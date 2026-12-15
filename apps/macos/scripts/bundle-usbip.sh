@@ -26,7 +26,7 @@ xcrun stapler validate "$SOURCE"
 ditto --rsrc --extattr "$SOURCE" "$TARGET"
 # Validate after copying and require both slices and the actual granted entitlement.
 codesign --verify --deep --strict --all-architectures -R "=$REQUIREMENT" "$TARGET"
-lipo -verify_arch arm64 x86_64 "$TARGET/Contents/MacOS/usbip-macos"
+lipo "$TARGET/Contents/MacOS/usbip-macos" -verify_arch arm64 x86_64
 codesign -d --entitlements - --xml "$TARGET" > "$WORK/entitlements.plist" 2>/dev/null
 test "$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.usb.host-controller-interface' "$WORK/entitlements.plist")" = true
 # This manifest also lets CI check the final DMG did not change any component files.
