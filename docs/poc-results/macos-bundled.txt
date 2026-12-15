@@ -1,20 +1,21 @@
-DriveRelay bundled macOS USB component verification
+DriveRelay shipped macOS DMG verification
 Date: 2026-12-15
-Source commit: 8fd2b9b
-Run: https://github.com/palermostest25/DriveRelay/actions/runs/49497807667
+Source commit: 417cf4b (v0.2.0 candidate)
+Run: https://github.com/palermostest25/DriveRelay/actions/runs/49524679464
 Host: GitHub macos-latest, macOS 26 Apple Silicon
-Disk: disposable 256 MiB FAT32/MBR, server and client on loopback
+Disks: disposable 256 MiB FAT32/MBR and 512 MiB exFAT/GPT, server and client on loopback
 
-PASS: universal DriveRelay and embedded engine (arm64 + x86_64)
-PASS: DMG hdiutil verification, .dmg.sha256 generation, and installation to a path containing spaces
-PASS: upstream DMG SHA-256, original Apple developer signature, profile and USB entitlement
-PASS: stapled notarisation ticket on original nested component
-PASS: every upstream component file unchanged after parent signing and DMG installation
-PASS: all 12 Swift tests, including relocated signature acceptance, tamper rejection, IOKit serial discovery, and live Ejector busy-refusal + clean eject
-PASS cycle 1: USB transport, external removable disk, stable serial, app-managed IOKit Ejector busy refusal + safe eject and clean release
-PASS cycle 2: USB transport, external removable disk, stable serial, safe eject and clean release
-PASS: data persists after reconnect through the DMG's bundled signed USB component
+PASS: Swift unit tests (17; live tests run in the steps below)
+PASS: universal DriveRelay app and embedded engine (arm64 + x86_64), AppIcon.icns
+PASS: DMG hdiutil verification, .dmg.sha256, installation to a path containing spaces
+PASS: upstream USB component SHA-256, original Apple signature, profile, USB entitlement, stapled ticket; files unchanged after parent signing; tampered copy rejected
+PASS Suite 1a: FAT32+MBR write + DiskArbitration Ejector (.busy refusal, then clean .ejected)
+PASS Suite 1b: FAT32+MBR persistence after reconnect
+PASS Suite 2a: GPT + exFAT mounted as USB, written, ejected via DiskArbitration
+PASS Suite 2b: GPT + exFAT persisted; read-only attach mounted write-protected and rejected writes
+PASS Suite 2c: server file browser read back the file macOS wrote inside the exFAT/GPT image
+PASS: self-updater rejected a mismatched SHA-256, verified the real DMG and nested signed component, atomically replaced the installed app
 
-The parent DriveRelay app remains ad-hoc signed, not notarised.
-No interactive SwiftUI click-through, rekordbox, or physical DJ hardware test performed.
+The parent DriveRelay app is ad-hoc signed, not notarised.
+No interactive SwiftUI click-through, rekordbox, or DJ hardware test performed.
 Upstream redistribution permission remains unresolved; see docs/THIRD_PARTY.md.
