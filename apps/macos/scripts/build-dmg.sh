@@ -84,8 +84,17 @@ Any macOS permission prompts still need your approval.
 If macOS says the app "cannot be opened" (builds without a Developer ID are not notarised):
 right-click DriveRelay.app > Open, then confirm, or allow it in System Settings > Privacy & Security.
 TXT
+retry_hdiutil() {
+  local attempt
+  for attempt in 1 2 3 4; do
+    if hdiutil "$@"; then return 0; fi
+    if [ "$attempt" -eq 4 ]; then return 1; fi
+    sleep $((attempt * 2))
+  done
+}
+
 DMG="$OUT/DriveRelay-${SHORT}.dmg"
-hdiutil create -volname "DriveRelay" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+retry_hdiutil create -volname "DriveRelay" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
 rm -rf "$STAGE"
 
 if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then codesign --force --timestamp --sign "$MACOS_SIGN_IDENTITY" "$DMG"; fi
@@ -96,7 +105,7 @@ if [ -n "${NOTARY_APPLE_ID:-}" ] && [ -n "${NOTARY_TEAM_ID:-}" ] && [ -n "${NOTA
 fi
 
 echo "==> Verify"
-hdiutil verify "$DMG"
+retry_hdiutil verify "$DMG"
 (cd "$OUT" && shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256")
 for f in DriveRelay driverelay-engine; do echo "$f: $(lipo -archs "$APP/Contents/MacOS/$f")"; done
 ls -lh "$DMG" "$DMG.sha256"
