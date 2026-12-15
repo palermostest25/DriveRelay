@@ -60,7 +60,7 @@ final class Updater: ObservableObject {
         didSet { UserDefaults.standard.set(includePrereleases, forKey: "updater.includePrereleases") }
     }
 
-    static let defaultReleasesAPI = URL(string: "https://api.github.com/repos/palermostest25/DriveRelay/releases?per_page=15")!
+    nonisolated static let defaultReleasesAPI = URL(string: "https://api.github.com/repos/palermostest25/DriveRelay/releases?per_page=15")!
 
     let releasesAPIURL: URL
     let currentVersionProvider: () -> String

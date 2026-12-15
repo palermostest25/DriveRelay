@@ -204,7 +204,6 @@ enum Ejector {
         let sem = DispatchSemaphore(value: 0)
         var status: DAReturn = 0
         var hasDissenter = false
-        var dissenterPID: pid_t = 0
         var dissenterText: String?
     }
 
@@ -214,7 +213,6 @@ enum Ejector {
         if let dissenter {
             box.hasDissenter = true
             box.status = DADissenterGetStatus(dissenter)
-            box.dissenterPID = DADissenterGetProcessID(dissenter)
             if let s = DADissenterGetStatusString(dissenter) as String? {
                 box.dissenterText = s
             }
@@ -222,32 +220,55 @@ enum Ejector {
         box.sem.signal()
     }
 
-    private static func processName(pid: pid_t) -> String? {
-        guard pid > 0 else { return nil }
-        let r = run("/bin/ps", ["-p", "\(pid)", "-o", "comm="])
-        if r.status == 0 {
-            let trimmed = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                return URL(fileURLWithPath: trimmed).lastPathComponent
+    private static func mountedPaths(forWholeDisk bsd: String) -> [String] {
+        let r = runStdout("/usr/sbin/diskutil", ["list", "-plist", "/dev/\(bsd)"])
+        guard r.status == 0, !r.data.isEmpty,
+              let plist = try? PropertyListSerialization.propertyList(from: r.data, options: [], format: nil) as? [String: Any],
+              let allDisks = plist["AllDisksAndPartitions"] as? [[String: Any]] else {
+            return []
+        }
+        var paths: [String] = []
+        for whole in allDisks {
+            if let m = whole["MountPoint"] as? String, !m.isEmpty { paths.append(m) }
+            for p in (whole["Partitions"] as? [[String: Any]] ?? []) {
+                if let m = p["MountPoint"] as? String, !m.isEmpty { paths.append(m) }
             }
         }
-        return nil
+        return paths
     }
 
-    private static func describeDissenter(_ box: DAResultBox) -> String {
+    private static func blockingProcesses(bsd: String) -> [String] {
+        var names: [String] = []
+        for mp in mountedPaths(forWholeDisk: bsd) {
+            let r = run("/usr/sbin/lsof", ["-F", "pc", "--", mp])
+            if r.status == 0 {
+                var curPID = ""
+                for line in r.output.split(separator: "\n") {
+                    if line.hasPrefix("p") {
+                        curPID = String(line.dropFirst())
+                    } else if line.hasPrefix("c") {
+                        let cmd = String(line.dropFirst())
+                        if !cmd.isEmpty {
+                            names.append(curPID.isEmpty ? cmd : "\(cmd) (PID \(curPID))")
+                        }
+                    }
+                }
+            }
+        }
+        return Array(Set(names)).sorted()
+    }
+
+    private static func describeDissenter(_ box: DAResultBox, bsd: String) -> String {
         var parts: [String] = []
         if let text = box.dissenterText, !text.isEmpty {
             parts.append(text)
         }
-        if box.dissenterPID > 0 {
-            if let name = processName(pid: box.dissenterPID) {
-                parts.append("Blocked by \(name) (PID \(box.dissenterPID))")
-            } else {
-                parts.append("Blocked by PID \(box.dissenterPID)")
-            }
+        let procs = blockingProcesses(bsd: bsd)
+        if !procs.isEmpty {
+            parts.append("In use by: \(procs.joined(separator: ", "))")
         }
         if parts.isEmpty {
-            parts.append("Volume is busy or dissented (status \(String(format: "0x%x", box.status)))")
+            parts.append("Volume is busy or dissented (status \(String(format: "0x%x", UInt32(bitPattern: box.status))))")
         }
         return parts.joined(separator: " — ")
     }
@@ -272,7 +293,7 @@ enum Ejector {
             return .busy("Timed out waiting for \(bsd) to unmount cleanly")
         }
         if unmountBox.hasDissenter && unmountBox.status != DAReturn(truncatingIfNeeded: kDAReturnNotMounted) {
-            return .busy(describeDissenter(unmountBox))
+            return .busy(describeDissenter(unmountBox, bsd: bsd))
         }
 
         // Step 2: Eject the media (flushes device & issues SCSI START STOP UNIT eject).
@@ -283,13 +304,12 @@ enum Ejector {
             return .busy("Timed out waiting for \(bsd) to eject cleanly")
         }
         if ejectBox.hasDissenter {
-            let msg = describeDissenter(ejectBox)
+            let msg = describeDissenter(ejectBox, bsd: bsd)
             if ejectBox.status == DAReturn(truncatingIfNeeded: kDAReturnBusy)
-                || ejectBox.status == DAReturn(truncatingIfNeeded: kDAReturnExclusiveAccess)
-                || ejectBox.dissenterPID > 0 {
+                || ejectBox.status == DAReturn(truncatingIfNeeded: kDAReturnExclusiveAccess) {
                 return .busy(msg)
             }
-            // Some raw/unmounted virtual disks have already vanished after unmount; confirm via IOKit/diskutil.
+            // Some raw/unmounted virtual disks have already vanished after unmount; confirm via diskutil.
             let check = run("/usr/sbin/diskutil", ["info", "/dev/\(bsd)"])
             if check.status != 0 {
                 return .ejected
