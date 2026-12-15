@@ -1,20 +1,20 @@
 DriveRelay bundled macOS USB component verification
 Date: 2026-12-15
-Source commit: fcfa85d63504142d2ed0509f0c95f42ebebe315f
-Run: https://github.com/palermostest25/DriveRelay/actions/runs/49477007587
+Source commit: 8fd2b9b
+Run: https://github.com/palermostest25/DriveRelay/actions/runs/49497807667
 Host: GitHub macos-latest, macOS 26 Apple Silicon
 Disk: disposable 256 MiB FAT32/MBR, server and client on loopback
 
 PASS: universal DriveRelay and embedded engine (arm64 + x86_64)
-PASS: DMG hdiutil verification and installation to a path containing spaces
+PASS: DMG hdiutil verification, .dmg.sha256 generation, and installation to a path containing spaces
 PASS: upstream DMG SHA-256, original Apple developer signature, profile and USB entitlement
 PASS: stapled notarisation ticket on original nested component
 PASS: every upstream component file unchanged after parent signing and DMG installation
-PASS: all 9 Swift tests, including relocated signature acceptance and tamper rejection
-PASS cycle 1: USB transport, external removable disk, stable serial, safe eject and clean release
+PASS: all 12 Swift tests, including relocated signature acceptance, tamper rejection, IOKit serial discovery, and live Ejector busy-refusal + clean eject
+PASS cycle 1: USB transport, external removable disk, stable serial, app-managed IOKit Ejector busy refusal + safe eject and clean release
 PASS cycle 2: USB transport, external removable disk, stable serial, safe eject and clean release
 PASS: data persists after reconnect through the DMG's bundled signed USB component
 
 The parent DriveRelay app remains ad-hoc signed, not notarised.
-No SwiftUI interaction, app-managed ejection, rekordbox, or physical DJ hardware test performed.
+No interactive SwiftUI click-through, rekordbox, or physical DJ hardware test performed.
 Upstream redistribution permission remains unresolved; see docs/THIRD_PARTY.md.
