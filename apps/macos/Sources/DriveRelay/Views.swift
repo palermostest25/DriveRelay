@@ -7,12 +7,13 @@ struct StatusBadge: View {
     let drive: Drive
     var body: some View {
         let (text, color): (String, Color) = {
-            if drive.isFenced { return ("Needs recovery", .red) }
+            if drive.takeover != nil { return ("Handing over", .orange) }
             if drive.isLeased {
                 if drive.live?.readOnly == true { return ("Read-only", .blue) }
                 return ("In use", .orange)
             }
-            if drive.needsCheck { return ("Needs check", .orange) }
+            if drive.isFenced { return ("Repairs on connect", .orange) }
+            if drive.needsCheck { return ("Checks on connect", .yellow) }
             return ("Ready", .green)
         }()
         Text(text)
@@ -20,6 +21,9 @@ struct StatusBadge: View {
             .padding(.horizontal, 7).padding(.vertical, 2)
             .background(color.opacity(0.18), in: Capsule())
             .foregroundStyle(color)
+            .help(drive.isFenced || drive.needsCheck
+                  ? "It wasn't ejected cleanly last time. DriveRelay checks and repairs it automatically when you connect."
+                  : "")
     }
 }
 
@@ -46,6 +50,17 @@ struct DriveRow: View {
         }
     }
 
+    private var holderLine: String {
+        guard let h = drive.holder else { return "In use on another computer" }
+        var line = "In use by \(h.label)"
+        if let ms = h.sinceMs, ms > 0 {
+            let f = RelativeDateTimeFormatter()
+            f.unitsStyle = .short
+            line += " · \(f.localizedString(for: Date(timeIntervalSince1970: Double(ms) / 1000), relativeTo: Date()))"
+        }
+        return line
+    }
+
     var body: some View {
         HStack(alignment: .center, spacing: 10) {
             Image(systemName: "externaldrive.fill").font(.title2).foregroundStyle(.secondary)
@@ -62,8 +77,8 @@ struct DriveRow: View {
                 }
                 Text("\(formatBytes(drive.usedBytes)) of \(formatBytes(drive.capacityBytes)) · \(drive.filesystem.uppercased()) · \(drive.schemeLabel)")
                     .font(.caption).foregroundStyle(.secondary)
-                if drive.isLeased, !isMine, let who = drive.lease.holderClient {
-                    Text("Owner: \(who)").font(.caption2).foregroundStyle(.secondary)
+                if drive.isLeased, !isMine {
+                    Text(holderLine).font(.caption2).foregroundStyle(.secondary)
                 } else if let sync = syncSubtitle {
                     Text(sync).font(.caption2).foregroundStyle(.secondary)
                 }
@@ -81,7 +96,17 @@ struct DriveRow: View {
             case .connecting, .ejecting:
                 ProgressView().controlSize(.small)
             default:
-                Button("Eject") { connection.safeDisconnect() }.buttonStyle(.borderedProminent)
+                Menu {
+                    Button("Eject") { connection.safeDisconnect() }
+                    Button("Check & Repair Now") { model.checkAndRepair() }
+                        .disabled(connection.isRepairing)
+                } label: {
+                    Text("Eject")
+                } primaryAction: {
+                    connection.safeDisconnect()
+                }
+                .fixedSize()
+                .help("Eject safely (click the arrow to check & repair the drive)")
             }
         } else {
             let canRW = drive.canConnect(clientID: ClientID.value, readOnly: false)
@@ -105,6 +130,10 @@ struct DriveRow: View {
                 Button("Connect RO") { model.connect(drive, readOnly: true) }
                     .disabled(connection.state.isActive)
                     .help("Attach as a hardware write-protected USB flash drive")
+            } else if drive.heldByOther(clientID: ClientID.value) {
+                Button("Take Over…") { confirmTakeOver() }
+                    .disabled(connection.state.isActive || model.takeover != nil)
+                    .help("Ask \(drive.holder?.label ?? "the other computer") to hand this drive over")
             } else {
                 Button("Connect") {}
                     .disabled(true)
@@ -114,10 +143,96 @@ struct DriveRow: View {
     }
 }
 
+extension DriveRow {
+    func confirmTakeOver() {
+        let who = drive.holder?.label ?? "another computer"
+        let a = NSAlert()
+        a.messageText = "Take over \(drive.name)?"
+        a.informativeText = "It's in use by \(who). Their Mac ejects it safely and hands it over, or they can say they still need it. If nobody answers within 30 seconds, it's handed over anyway."
+        a.addButton(withTitle: "Take Over")
+        a.addButton(withTitle: "Cancel")
+        if a.runModal() == .alertFirstButtonReturn { model.takeOver(drive) }
+    }
+}
+
 struct ConnectionBanner: View {
+    @EnvironmentObject var model: AppModel
     @ObservedObject var connection: ConnectionManager
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            if let n = connection.networkBanner {
+                HStack(alignment: .top, spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(n).font(.callout).foregroundStyle(.orange)
+                }
+                if connection.isReconnecting {
+                    Button("Stop reconnecting") { connection.cancelReconnect() }.controlSize(.small)
+                }
+            }
+            if let h = connection.handover {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label("\(h.who) wants \(connection.state.driveName ?? "this drive")\(h.force ? " now" : "")", systemImage: "person.2.fill")
+                        .font(.callout.weight(.semibold)).foregroundStyle(.orange)
+                    if let busy = h.busyMessage {
+                        Text("It's still in use (\(busy)). Save your work, then hand it over. It's handed over automatically in \(Text(h.deadline, style: .relative)).")
+                            .font(.caption)
+                        HStack {
+                            Button("Hand Over Now") { connection.handOverNow() }.buttonStyle(.borderedProminent)
+                            if !h.force { Button("Keep Using") { connection.keepUsing() } }
+                        }
+                        .controlSize(.small)
+                    } else {
+                        Text("Ejecting and handing it over…").font(.caption)
+                    }
+                }
+            }
+            if let t = model.takeover {
+                VStack(alignment: .leading, spacing: 4) {
+                    switch t.state {
+                    case "declined":
+                        Label("\(t.holder) is still using \(t.driveName)", systemImage: "hand.raised.fill")
+                            .font(.callout).foregroundStyle(.orange)
+                        if let m = t.message { Text("“\(m)”").font(.caption) }
+                        HStack {
+                            Button("Take Over Anyway") { model.takeOverAnyway() }
+                            Button("OK") { model.cancelTakeover() }
+                        }.controlSize(.small)
+                    case "failed":
+                        Label(t.message ?? "Couldn't take over \(t.driveName).", systemImage: "exclamationmark.triangle.fill")
+                            .font(.callout).foregroundStyle(.red)
+                        Button("OK") { model.cancelTakeover() }.controlSize(.small)
+                    default:
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text(t.message ?? "Asking \(t.holder) to hand over \(t.driveName)…\(t.remaining.map { " (up to \($0)s)" } ?? "")")
+                                .font(.callout)
+                        }
+                        Button("Cancel") { model.cancelTakeover() }.controlSize(.small)
+                    }
+                }
+            }
+            if let r = connection.repairStatus {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text(r).font(.callout)
+                }
+            }
+            if let p = connection.problem {
+                VStack(alignment: .leading, spacing: 4) {
+                    Label(p.title, systemImage: p.offerErase ? "exclamationmark.triangle.fill" : "wrench.and.screwdriver.fill")
+                        .font(.callout.weight(.semibold)).foregroundStyle(p.offerErase ? .red : .orange)
+                    Text(p.message).font(.caption).fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        if p.offerCheck, connection.state.connectedDriveName == p.driveName {
+                            Button("Check Again") { connection.checkAndRepair() }.disabled(connection.isRepairing)
+                        }
+                        if p.offerErase, let d = model.drives.first(where: { $0.id == p.driveID }) {
+                            Button("Erase Drive…", role: .destructive) { Task { await model.eraseDrive(d) } }
+                        }
+                        Button("Dismiss") { connection.problem = nil }
+                    }.controlSize(.small)
+                }
+            }
             if case .failed(let msg) = connection.state {
                 Label(msg, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red).font(.callout)
                 Button("Dismiss") { connection.dismissFailure() }.controlSize(.small)
@@ -134,7 +249,7 @@ struct ConnectionBanner: View {
                     Button("Emergency disconnect…", role: .destructive) {
                         let a = NSAlert()
                         a.messageText = "Emergency disconnect?"
-                        a.informativeText = "This cuts the USB connection without unmounting. Files may be lost or corrupted, and the drive will be fenced until an administrator recovers and checks it. Use Eject instead unless the drive is stuck."
+                        a.informativeText = "This cuts the USB connection without unmounting. Files being written may be lost. The drive is checked and repaired automatically the next time it connects. Use Eject instead unless the drive is stuck."
                         a.alertStyle = .critical
                         a.addButton(withTitle: "Cut connection")
                         a.addButton(withTitle: "Cancel")

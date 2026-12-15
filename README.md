@@ -28,12 +28,15 @@ Create and manage drives in the web console, or from the CLI:
 
 - Userspace USB/IP + USB Bulk-Only + SCSI emulation (no kernel modules, no privileged container).
 - Drives: FAT32 or exFAT, MBR or GPT, or raw; sparse; up to 4 TiB+ with GPT; per-drive USB identity; optional write-through; import of existing disk images.
-- Exclusive write lease with fencing epochs; expired or crashed sessions are fenced, never silently handed over. Users with read access can attach a drive write-protected.
+- Exclusive write lease with fencing epochs. A session that was cut off is fenced; the next connect recovers the drive and the Mac app checks and repairs it (`diskutil repairVolume`) by itself. No admin step.
+- Sharing between computers: a drive in use shows who has it ("In use by alice on Studio Mac"). **Take Over** asks their Mac, which ejects safely and hands it over; if something still has files open, that person can hand over or keep using it. Unanswered requests are handed over after 30 seconds.
+- Network drops don't unmount the drive: the data plane reconnects and replays in-flight USB requests exactly once. Longer outages reconnect automatically for up to 10 minutes.
+- Users with read access can attach a drive write-protected.
 - Authenticated TLS 1.3 data plane with certificate pinning (raw USB/IP is never exposed).
 - Snapshots, restore, clone, format, archive, image download, structural check, read-only file browser and file download.
 - Cloud sync and backup: deduplicated incremental image backups or file-tree sync to a local/NAS path, S3-compatible storage, WebDAV, or anything rclone supports (Google Drive, OneDrive, Dropbox, SFTP, SMB, ...); sync on eject or on a schedule; cloud restore; retention.
 - Users, roles, per-drive permissions, API tokens, OIDC single sign-on, signed webhooks, events, Prometheus metrics, redacted diagnostics bundle, update checker.
-- Mac menu-bar app: Keychain credentials, OIDC sign-in, safe eject (DiskArbitration, never forced), emergency disconnect, read-only connect, copy a virtual drive to a physical USB stick, notifications, launch at login, and a self-updater (SHA-256 + signature verified, atomic replace).
+- Mac menu-bar app: Keychain credentials, OIDC sign-in, safe eject (DiskArbitration; only forced when handing a drive over), automatic check & repair, take-over prompts, automatic reconnect, notifications that say how to fix a problem (including Erase Drive for a filesystem macOS can't repair; the server keeps a snapshot first), emergency disconnect, read-only connect, copy a virtual drive to a physical USB stick, launch at login, and a self-updater (SHA-256 + signature verified, atomic replace).
 
 ## Layout
 

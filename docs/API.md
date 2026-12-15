@@ -17,10 +17,16 @@ Base path `/api/v1`. JSON in and out. Authenticate with `Authorization: Bearer <
 | `GET /drives/{id}` | user | detail incl. filesystem inspection |
 | `PATCH /drives/{id}` `{name,write_through,usb_vendor_id,usb_product_id,usb_manufacturer,usb_product}` | admin | rename, toggle write-through (every write fsynced before it is acknowledged), change the USB identity |
 | `PUT /drives/{id}/permissions/{userId}` `{access}` | admin | `read`, `write` or `""` to remove |
-| `POST /drives/{id}/attach` `{client_id,mode}` | write access (`mode:"read"`: read access) | acquire the lease; returns `session` (with `session_token`) and `tunnel` (`host,port,busid,cert_sha256,heartbeat_seconds`). `mode:"read"` presents the device write-protected (SCSI WP) |
+| `POST /drives/{id}/attach` `{client_id,mode,client_name}` | write access (`mode:"read"`: read access) | acquire the lease; returns `session` (with `session_token`, `needs_check`, `recovered`) and `tunnel` (`host,port,busid,cert_sha256,heartbeat_seconds`). `mode:"read"` presents the device write-protected (SCSI WP). A **fenced** drive is recovered automatically (`recovered:true`) and stays `needs_check` until a client reports a check. `client_name` is how this computer is shown to others |
+| `POST /drives/{id}/takeover` `{client_id,client_name,force}` | write access | ask the computer holding the drive to hand it over. 202 `{state:"pending",holder,request}`; `request.remaining_ms` is how long the holder has (30 s, or 10 s when `force`). Returns `free` / `yours` straight away if there is nothing to take over |
+| `GET /drives/{id}/takeover?client_id=` | write access | poll a request: `pending`, `declined` (`message` = the holder's reason), `free` (connect now), `busy` (server snapshot or backup running), `none`. Once the deadline has passed this hands the drive over: the holder's session is closed as `taken_over` and the drive is freed with `needs_check` set |
+| `DELETE /drives/{id}/takeover?client_id=` | write access | withdraw a request |
+| `GET /sessions/{id}/status` | session owner | polled by the holder: `{active, takeover}` while someone is asking; after the session ended, `closed_reason` (`released`, `taken_over`, `recovered`, ...) and `taken_over` `{by,by_client,forced}` |
+| `POST /sessions/{id}/takeover/decline` `{reason}` | session owner | keep the drive; refused (409) if the request was forced |
+| `POST /drives/{id}/check-result` `{ok,repaired,detail}` | write access | a client that checked (and if needed repaired) the filesystem reports back; `ok:true` clears `needs_check` |
 | `POST /sessions/{id}/heartbeat` | session owner | renew lease (409 if stale) |
 | `POST /sessions/{id}/release` `{clean}` | session owner | `clean:true` is refused (409) while the USB device is still attached; `clean:false` is the emergency disconnect and fences the drive |
-| `POST /drives/{id}/recover` | admin | clear a fenced lease; drive stays flagged `needs_check` |
+| `POST /drives/{id}/recover` | admin | clear a fenced lease by hand; drive stays flagged `needs_check` (attach does this automatically) |
 | `POST /drives/{id}/check` | admin | structural inspection under an exclusive server lease; clears `needs_check` only if clean |
 | `GET/POST /drives/{id}/snapshots` | user / admin | list / take a consistent snapshot (409 if a client holds the drive) |
 | `POST /drives/{id}/snapshots/{sid}/restore` `{confirm}` | admin | verifies the snapshot checksum, takes a safety snapshot, then restores; `confirm` must equal the drive name |
@@ -49,6 +55,8 @@ Base path `/api/v1`. JSON in and out. Authenticate with `Authorization: Bearer <
 
 TLS 1.3 on `tunnel.port`. Pin the certificate by SHA-256 of the leaf (`tunnel.cert_sha256`). Send one line `DRTUN1 <session_token>\n`; the server answers `OK\n` or `ERR <reason>\n`. After `OK` the connection carries exactly one USB/IP request (device list, or import followed by the URB stream) for bus id `tunnel.busid`. Reconnecting with the same session token takes over from the previous connection. Opening several connections is fine; only one can hold the device.
 
+**Resuming after a network drop.** `DRTUN1 <session_token> RESUME\n` continues the URB stream of the session's imported device on a new connection, with no import step. The client resends every request it has not had an answer to; the server executes each sequence number once, replays cached replies for requests it already finished, and completes requests still in flight. The USB host never sees the drop. `ERR nothing to resume` means the session has no device to resume (for example it was handed to another computer).
+
 ## Event types
 
-`drive.created|imported|cloned|archived|restored|formatted|checked`, `session.attached|released`, `lease.fenced|recovered`, `snapshot.created|restored`, `drive.flush_failed`, `sync.started|completed|failed|restored|policy_updated`, `provider.created`, `user.created`, `auth.login_failed|oidc_login`.
+`drive.created|imported|cloned|archived|restored|formatted|checked|check_failed|takeover_requested|takeover_declined|taken_over`, `session.attached|released`, `lease.fenced|recovered` (`automatic` when attach did it), `snapshot.created|restored`, `drive.flush_failed`, `sync.started|completed|failed|restored|policy_updated`, `provider.created`, `user.created`, `auth.login_failed|oidc_login`.

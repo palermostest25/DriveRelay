@@ -50,4 +50,10 @@ enum ClientID {
         UserDefaults.standard.set(v, forKey: "clientID")
         return v
     }
+
+    /// How this Mac is shown to others ("in use by alice on Studio Mac").
+    static var displayName: String {
+        let n = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+        return n.hasSuffix(".local") ? String(n.dropLast(6)) : n
+    }
 }

@@ -95,6 +95,12 @@ func (a *App) Handler() http.Handler {
 	mux.Handle("POST /api/v1/webhooks/{id}/test", admin(a.testWebhook))
 	mux.Handle("GET /api/v1/webhooks/{id}/deliveries", admin(a.listWebhookDeliveries))
 
+	mux.Handle("POST /api/v1/drives/{id}/takeover", auth(a.requestTakeover))
+	mux.Handle("GET /api/v1/drives/{id}/takeover", auth(a.takeoverStatusHandler))
+	mux.Handle("DELETE /api/v1/drives/{id}/takeover", auth(a.cancelTakeover))
+	mux.Handle("POST /api/v1/drives/{id}/check-result", auth(a.checkResult))
+	mux.Handle("GET /api/v1/sessions/{id}/status", auth(a.sessionStatus))
+	mux.Handle("POST /api/v1/sessions/{id}/takeover/decline", auth(a.declineTakeover))
 	mux.Handle("POST /api/v1/sessions/{id}/heartbeat", auth(a.heartbeat))
 	mux.Handle("POST /api/v1/sessions/{id}/release", auth(a.release))
 
@@ -143,9 +149,9 @@ func (a *App) fail(w http.ResponseWriter, err error) {
 	case errors.Is(err, ErrInvalid):
 		writeErr(w, 400, strings.TrimPrefix(err.Error(), ErrInvalid.Error()+": "))
 	case errors.Is(err, lease.ErrHeld):
-		writeErr(w, 409, "drive is write-leased by another client; wait for it to eject, or an admin can recover it")
+		writeErr(w, 409, "drive is in use on another computer; use Take Over to ask for it")
 	case errors.Is(err, lease.ErrFenced):
-		writeErr(w, 409, "drive is fenced after an interrupted session (data may be inconsistent); an administrator must run Recover and Check")
+		writeErr(w, 409, "drive is being recovered after an interrupted session; connect again to check and repair it")
 	case errors.Is(err, lease.ErrStale):
 		writeErr(w, 409, "session is stale: its lease expired or was superseded")
 	case errors.Is(err, ErrAttached):
@@ -412,6 +418,8 @@ type driveView struct {
 	Live       any               `json:"live,omitempty"`
 	SyncPolicy *store.SyncPolicy `json:"sync_policy,omitempty"`
 	LastSync   *store.SyncJob    `json:"last_sync,omitempty"`
+	Holder     *holderView       `json:"holder,omitempty"`
+	Takeover   *takeoverReq      `json:"takeover,omitempty"`
 }
 
 func (a *App) view(r *http.Request, d *store.Drive, acc string, detail bool) driveView {
@@ -430,6 +438,10 @@ func (a *App) view(r *http.Request, d *store.Drive, acc string, detail bool) dri
 			"read_bytes": s.ReadBytes.Load(), "write_bytes": s.WriteBytes.Load(),
 			"scsi_commands": s.SCSICommands.Load(), "scsi_errors": s.SCSIErrors.Load(), "sync_ops": s.SyncOps.Load(),
 		}
+	}
+	v.Holder = a.holderOf(d.ID)
+	if t := a.pendingTakeover(d.ID); t != nil && t.State == "pending" {
+		v.Takeover = t
 	}
 	if pol, err := a.db.SyncPolicy(r.Context(), d.ID); err == nil {
 		v.SyncPolicy = pol
@@ -549,8 +561,9 @@ func (a *App) setPerm(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) attach(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ClientID string `json:"client_id"`
-		Mode     string `json:"mode"` // "write" (default) or "read"
+		ClientID   string `json:"client_id"`
+		Mode       string `json:"mode"`        // "write" (default) or "read"
+		ClientName string `json:"client_name"` // shown to others: "in use by alice on Studio Mac"
 	}
 	if err := decode(r, &req); err != nil {
 		a.fail(w, err)
@@ -563,7 +576,10 @@ func (a *App) attach(w http.ResponseWriter, r *http.Request) {
 	if _, _, ok := a.driveFor(w, r); !ok {
 		return
 	}
-	s, err := a.Attach(r.Context(), user(r), r.PathValue("id"), req.ClientID, req.Mode)
+	if len(req.ClientName) > 80 {
+		req.ClientName = req.ClientName[:80]
+	}
+	s, err := a.Attach(r.Context(), user(r), r.PathValue("id"), req.ClientID, req.Mode, strings.TrimSpace(req.ClientName))
 	if err != nil {
 		a.fail(w, err)
 		return
@@ -577,6 +593,9 @@ func (a *App) attach(w http.ResponseWriter, r *http.Request) {
 	}
 	_, port, _ := net.SplitHostPort(a.cfg.TunnelAddr)
 	p, _ := strconv.Atoi(port)
+	if a.cfg.TunnelPort > 0 {
+		p = a.cfg.TunnelPort
+	}
 	writeJSON(w, 201, map[string]any{
 		"session": s,
 		"tunnel": map[string]any{

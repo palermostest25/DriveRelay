@@ -36,6 +36,81 @@ struct SyncJobSummary: Codable, Equatable {
     var createdAt: Int64?
 }
 
+/// Who has a drive right now, as the server sees it.
+struct Holder: Codable, Equatable {
+    var user: String?
+    var clientName: String?
+    var sinceMs: Int64?
+    var readOnly: Bool?
+    var attached: Bool?
+
+    /// "alice on Studio Mac"
+    var label: String {
+        let u = (user ?? "").isEmpty ? "someone" : user!
+        if let c = clientName, !c.isEmpty { return "\(u) on \(c)" }
+        return u
+    }
+}
+
+/// A request by another computer to hand a drive over.
+struct TakeoverInfo: Codable, Equatable {
+    var id: String
+    var byUser: String?
+    var byClientName: String?
+    var force: Bool?
+    var state: String?
+    var reason: String?
+    var remainingMs: Int64?
+
+    var requesterLabel: String {
+        let u = (byUser ?? "").isEmpty ? "Someone" : byUser!
+        if let c = byClientName, !c.isEmpty { return "\(u) on \(c)" }
+        return u
+    }
+}
+
+/// Answer to a take-over request: free (connect now), yours, pending, declined, busy, none.
+struct TakeoverStatus: Decodable, Equatable {
+    var state: String
+    var message: String?
+    var holder: Holder?
+    var request: TakeoverInfo?
+}
+
+/// What the holder of a session sees: why it ended, if it did.
+struct SessionStatusInfo: Decodable {
+    var active: Bool
+    var closedReason: String?
+    var takenOver: [String: String]?
+
+    enum CodingKeys: String, CodingKey { case active, closedReason, takenOver }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        active = try c.decodeIfPresent(Bool.self, forKey: .active) ?? false
+        closedReason = try c.decodeIfPresent(String.self, forKey: .closedReason)
+        // Event data is loosely typed; keep the string fields.
+        if let raw = try? c.decodeIfPresent([String: LooseValue].self, forKey: .takenOver) {
+            takenOver = raw.compactMapValues { $0.string }
+        }
+    }
+
+    var takenOverBy: String? {
+        guard let by = takenOver?["by"], !by.isEmpty else { return nil }
+        if let c = takenOver?["byClient"] ?? takenOver?["by_client"], !c.isEmpty { return "\(by) on \(c)" }
+        return by
+    }
+}
+
+/// Decodes any JSON scalar, keeping strings.
+struct LooseValue: Decodable {
+    var string: String?
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        string = try? c.decode(String.self)
+    }
+}
+
 struct OIDCProviderInfo: Codable, Identifiable, Equatable {
     var id: String
     var name: String
@@ -58,6 +133,8 @@ struct Drive: Codable, Identifiable, Equatable {
     var live: LiveStats?
     var syncPolicy: SyncPolicySummary?
     var lastSync: SyncJobSummary?
+    var holder: Holder?
+    var takeover: TakeoverInfo?
 
     var schemeLabel: String { (partitionScheme ?? "mbr").uppercased() }
     var isFenced: Bool { lease.state == "fenced" }
@@ -70,8 +147,15 @@ struct Drive: Codable, Identifiable, Equatable {
         } else {
             guard access == "write" else { return false }
         }
-        if lease.state == "free" { return true }
+        // A fenced drive (cut off last time) is recovered by the server on connect; the app
+        // then checks and repairs it, so there is nothing for anyone to do by hand.
+        if lease.state == "free" || lease.state == "fenced" { return true }
         return lease.state == "active" && lease.holderClient == clientID
+    }
+
+    /// In use on another computer: offer Take Over.
+    func heldByOther(clientID: String) -> Bool {
+        archivedAt == nil && access == "write" && lease.state == "active" && lease.holderClient != clientID
     }
     var canConnect: Bool { canConnect(clientID: "", readOnly: false) }
     var canConnectReadOnly: Bool { canConnect(clientID: "", readOnly: true) }
@@ -169,6 +253,44 @@ struct API {
 
     func triggerSync(driveID: String) async throws {
         _ = try await request("POST", "/api/v1/drives/\(driveID)/sync")
+    }
+
+    func requestTakeover(driveID: String, clientID: String, clientName: String, force: Bool) async throws -> TakeoverStatus {
+        try Self.decoder.decode(TakeoverStatus.self, from: try await request("POST", "/api/v1/drives/\(driveID)/takeover", jsonBody: [
+            "client_id": clientID, "client_name": clientName, "force": force,
+        ]))
+    }
+
+    func takeoverStatus(driveID: String, clientID: String) async throws -> TakeoverStatus {
+        let q = clientID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? clientID
+        return try Self.decoder.decode(TakeoverStatus.self, from: try await request("GET", "/api/v1/drives/\(driveID)/takeover?client_id=\(q)"))
+    }
+
+    func cancelTakeover(driveID: String, clientID: String) async throws {
+        let q = clientID.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? clientID
+        _ = try await request("DELETE", "/api/v1/drives/\(driveID)/takeover?client_id=\(q)")
+    }
+
+    func declineTakeover(sessionID: String, reason: String) async throws {
+        _ = try await request("POST", "/api/v1/sessions/\(sessionID)/takeover/decline", jsonBody: ["reason": reason])
+    }
+
+    func sessionStatus(sessionID: String) async throws -> SessionStatusInfo {
+        try Self.decoder.decode(SessionStatusInfo.self, from: try await request("GET", "/api/v1/sessions/\(sessionID)/status", timeout: 5))
+    }
+
+    func reportCheck(driveID: String, ok: Bool, repaired: Bool, detail: String) async throws {
+        _ = try await request("POST", "/api/v1/drives/\(driveID)/check-result", jsonBody: [
+            "ok": ok, "repaired": repaired, "detail": detail,
+        ])
+    }
+
+    /// Erases the drive with its current filesystem and partition scheme. The server keeps a
+    /// safety snapshot of the old contents first.
+    func eraseDrive(_ d: Drive) async throws {
+        _ = try await request("POST", "/api/v1/drives/\(d.id)/format", jsonBody: [
+            "confirm": d.name, "filesystem": d.filesystem, "partition_scheme": d.partitionScheme ?? "",
+        ], timeout: 120)
     }
 
     func downloadDiagnostics() async throws -> Data {

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -32,6 +33,8 @@ func main() {
 	flag.StringVar(&cfg.APIAddr, "api", envOr("DRIVERELAY_API_ADDR", ":8080"), "HTTP listen address for the API and web UI (put behind an HTTPS reverse proxy)")
 	flag.StringVar(&cfg.TunnelAddr, "tunnel", envOr("DRIVERELAY_TUNNEL_ADDR", ":3242"), "TLS listen address for the USB data plane")
 	flag.StringVar(&cfg.TunnelHost, "tunnel-host", envOr("DRIVERELAY_TUNNEL_HOST", ""), "host name clients should use for the data plane (default: the host they used for the API)")
+	tunnelPort, _ := strconv.Atoi(envOr("DRIVERELAY_TUNNEL_PORT", "0"))
+	flag.IntVar(&cfg.TunnelPort, "tunnel-port", tunnelPort, "port clients should use for the data plane, if not the listen port (NAT or port mapping)")
 	flag.StringVar(&cfg.TLSCert, "tunnel-cert", envOr("DRIVERELAY_TUNNEL_CERT", ""), "optional PEM certificate for the data plane (default: self-signed, pinned by clients)")
 	flag.StringVar(&cfg.TLSKey, "tunnel-key", envOr("DRIVERELAY_TUNNEL_KEY", ""), "optional PEM key for the data plane")
 	flag.DurationVar(&cfg.LeaseTTL, "lease-ttl", 45*time.Second, "write-lease lifetime without a heartbeat")

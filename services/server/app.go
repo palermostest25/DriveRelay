@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ type Config struct {
 	APIAddr    string
 	TunnelAddr string
 	TunnelHost string // host clients should dial for the data plane; empty = derive from request
+	TunnelPort int    // port clients should dial, when it differs from the listen port (NAT, proxy)
 	LeaseTTL   time.Duration
 	TLSCert    string
 	TLSKey     string
@@ -59,6 +61,9 @@ type App struct {
 
 	oidcMu     sync.Mutex
 	oidcStates map[string]oidcAuthState
+
+	handoffMu sync.Mutex
+	takeovers map[string]*takeoverReq // by drive id
 }
 
 type usageEntry struct {
@@ -91,6 +96,7 @@ func NewApp(cfg Config, log *slog.Logger) (*App, error) {
 		lives:      map[string]*liveDrive{},
 		usage:      map[string]*usageEntry{},
 		oidcStates: map[string]oidcAuthState{},
+		takeovers:  map[string]*takeoverReq{},
 	}
 	return a, nil
 }
@@ -116,8 +122,25 @@ type liveDrive struct {
 	blk       *blockfile.FileBlockDevice
 	dev       *usbip.MassStorageDevice
 
+	// Who holds it, for "in use by Alice's MacBook since 14:02".
+	userID, userName, clientName string
+	since                        time.Time
+
 	mu  sync.Mutex
-	cur *attachment // current USB/IP import connection, if any
+	cur *attachment       // current USB/IP import connection, if any
+	urb *usbip.URBSession // URB state of the import; a reconnect resumes it
+}
+
+func (l *liveDrive) setURB(s *usbip.URBSession) {
+	l.mu.Lock()
+	l.urb = s
+	l.mu.Unlock()
+}
+
+func (l *liveDrive) urbSession() *usbip.URBSession {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.urb
 }
 
 type attachment struct {
@@ -169,7 +192,7 @@ func (l *liveDrive) kick() {
 	}
 }
 
-func (a *App) openLive(d *store.Drive, epoch int64, sessionID string, readOnly bool) (*liveDrive, error) {
+func (a *App) openLive(d *store.Drive, epoch int64, sessionID string, readOnly bool, u *store.User, clientName string) (*liveDrive, error) {
 	blk, err := blockfile.Open(d.ImagePath, readOnly)
 	if err != nil {
 		return nil, fmt.Errorf("open backing image: %w", err)
@@ -183,7 +206,10 @@ func (a *App) openLive(d *store.Drive, epoch int64, sessionID string, readOnly b
 	dev := usbip.NewMassStorageDevice(id, blk, usbip.DeviceCallbacks{
 		OnEject: func() { a.log.Info("host issued SCSI eject", "drive", d.ID) },
 	})
-	lv := &liveDrive{drive: d, epoch: epoch, sessionID: sessionID, readOnly: readOnly, blk: blk, dev: dev}
+	lv := &liveDrive{drive: d, epoch: epoch, sessionID: sessionID, readOnly: readOnly, blk: blk, dev: dev, since: time.Now(), clientName: clientName}
+	if u != nil {
+		lv.userID, lv.userName = u.ID, u.Username
+	}
 	a.mu.Lock()
 	a.lives[d.ID] = lv
 	a.mu.Unlock()
@@ -224,6 +250,11 @@ type Session struct {
 	Token     string `json:"session_token,omitempty"`
 	ExpiresAt int64  `json:"lease_expires_at"`
 	Resumed   bool   `json:"resumed"`
+	// NeedsCheck: the previous session ended without a clean eject. The client should
+	// check and repair the filesystem once it appears, then report the result.
+	NeedsCheck bool `json:"needs_check"`
+	// Recovered: the drive was fenced and has been recovered automatically for this attach.
+	Recovered bool `json:"recovered"`
 }
 
 var (
@@ -233,7 +264,7 @@ var (
 	ErrBusy      = errors.New("drive is busy")
 )
 
-func (a *App) Attach(ctx context.Context, u *store.User, driveID, clientID, mode string) (*Session, error) {
+func (a *App) Attach(ctx context.Context, u *store.User, driveID, clientID, mode, clientName string) (*Session, error) {
 	if mode == "" {
 		mode = "write"
 	}
@@ -255,6 +286,17 @@ func (a *App) Attach(ctx context.Context, u *store.User, driveID, clientID, mode
 		return nil, ErrForbidden
 	}
 	g, err := a.leases.Acquire(ctx, d.ID, u.ID, clientID)
+	recovered := false
+	if errors.Is(err, lease.ErrFenced) {
+		// The previous session was cut off. Nobody holds the drive any more, so recover it
+		// here instead of making someone find an admin: the drive stays flagged needs_check
+		// and the connecting client checks and repairs the filesystem.
+		if rerr := a.recover(ctx, u.ID, d.ID, true); rerr != nil {
+			return nil, rerr
+		}
+		recovered = true
+		g, err = a.leases.Acquire(ctx, d.ID, u.ID, clientID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -271,29 +313,39 @@ func (a *App) Attach(ctx context.Context, u *store.User, driveID, clientID, mode
 		_ = a.leases.Release(ctx, d.ID, g.Epoch, true)
 		return nil, err
 	}
-	if _, err := a.openLive(d, g.Epoch, sid, mode == "read"); err != nil {
+	if _, err := a.openLive(d, g.Epoch, sid, mode == "read", u, clientName); err != nil {
 		_ = a.leases.Release(ctx, d.ID, g.Epoch, true)
 		return nil, err
 	}
-	a.emit("session.attached", d.ID, u.ID, map[string]any{"session": sid, "epoch": g.Epoch, "client": clientID, "mode": mode, "resumed": g.Resumed})
-	return &Session{ID: sid, DriveID: d.ID, Epoch: g.Epoch, Mode: mode, Token: secret, ExpiresAt: g.ExpiresAt.Unix(), Resumed: g.Resumed}, nil
+	a.finishTakeover(d.ID, u.ID)
+	needsCheck := d.NeedsCheck
+	if fresh, err := a.db.Drive(ctx, d.ID); err == nil {
+		needsCheck = fresh.NeedsCheck
+	}
+	a.emit("session.attached", d.ID, u.ID, map[string]any{"session": sid, "epoch": g.Epoch, "client": clientID, "client_name": clientName,
+		"mode": mode, "resumed": g.Resumed, "recovered": recovered, "needs_check": needsCheck})
+	return &Session{ID: sid, DriveID: d.ID, Epoch: g.Epoch, Mode: mode, Token: secret, ExpiresAt: g.ExpiresAt.Unix(),
+		Resumed: g.Resumed, NeedsCheck: needsCheck, Recovered: recovered}, nil
 }
 
 type sessionRow struct {
 	ID, DriveID, UserID, ClientID string
 	Epoch                         int64
 	ClosedAt                      *int64
+	CloseReason                   string
 }
 
 func (a *App) sessionByID(ctx context.Context, id string) (*sessionRow, error) {
 	s := &sessionRow{}
 	var closed *int64
-	err := a.db.QueryRowContext(ctx, `SELECT id,drive_id,user_id,client_id,epoch,closed_at FROM sessions WHERE id=?`, id).
-		Scan(&s.ID, &s.DriveID, &s.UserID, &s.ClientID, &s.Epoch, &closed)
+	var reason sql.NullString
+	err := a.db.QueryRowContext(ctx, `SELECT id,drive_id,user_id,client_id,epoch,closed_at,close_reason FROM sessions WHERE id=?`, id).
+		Scan(&s.ID, &s.DriveID, &s.UserID, &s.ClientID, &s.Epoch, &closed, &reason)
 	if err != nil {
 		return nil, store.ErrNotFound
 	}
 	s.ClosedAt = closed
+	s.CloseReason = reason.String
 	return s, nil
 }
 
@@ -385,13 +437,17 @@ func (a *App) sweeper(ctx context.Context) {
 
 // Recover is the explicit administrative clear of a fenced/stuck lease.
 func (a *App) Recover(ctx context.Context, userID, driveID string) error {
+	return a.recover(ctx, userID, driveID, false)
+}
+
+func (a *App) recover(ctx context.Context, userID, driveID string, auto bool) error {
 	_ = a.closeLive(driveID)
 	prev, err := a.leases.Recover(ctx, driveID)
 	if err != nil {
 		return err
 	}
 	_, _ = a.db.ExecContext(ctx, `UPDATE sessions SET closed_at=?, close_reason='recovered' WHERE drive_id=? AND closed_at IS NULL`, time.Now().Unix(), driveID)
-	a.emit("lease.recovered", driveID, userID, map[string]any{"previous_state": prev.State, "previous_epoch": prev.Epoch})
+	a.emit("lease.recovered", driveID, userID, map[string]any{"previous_state": prev.State, "previous_epoch": prev.Epoch, "automatic": auto})
 	return nil
 }
 

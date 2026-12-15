@@ -70,14 +70,98 @@ final class DriveRelayTests: XCTestCase {
         XCTAssertEqual(drives[0].lease.epoch, 3)
     }
 
-    func testFencedDriveCannotConnect() throws {
+    func testFencedDriveConnectsAndIsRepairedAutomatically() throws {
         let json = """
         {"id":"a","name":"x","capacity_bytes":1,"filesystem":"fat32","usb_serial":"S","access":"write","needs_check":true,"lease":{"state":"fenced"}}
         """.data(using: .utf8)!
         let d = JSONDecoder(); d.keyDecodingStrategy = .convertFromSnakeCase
         let drive = try d.decode(Drive.self, from: json)
         XCTAssertTrue(drive.isFenced)
-        XCTAssertFalse(drive.canConnect)
+        // The server recovers a fenced drive on connect; the app then checks and repairs it.
+        XCTAssertTrue(drive.canConnect)
+        XCTAssertFalse(drive.heldByOther(clientID: "me"))
+    }
+
+    func testDriveHeldByAnotherMacOffersTakeOver() throws {
+        let json = """
+        {"id":"a","name":"Gig USB","capacity_bytes":1,"filesystem":"fat32","usb_serial":"S","access":"write","needs_check":false,
+         "lease":{"state":"active","holder_client":"studio-1234","epoch":4},
+         "holder":{"user":"alice","client_name":"Studio Mac","since_ms":1760000000000,"read_only":false,"attached":true},
+         "takeover":{"id":"t1","drive_id":"a","by_user_id":"u2","by_user":"bob","by_client_name":"Booth Mac","force":false,
+                     "state":"pending","created_at_ms":1,"deadline_ms":2,"remaining_ms":27000}}
+        """.data(using: .utf8)!
+        let d = JSONDecoder(); d.keyDecodingStrategy = .convertFromSnakeCase
+        let drive = try d.decode(Drive.self, from: json)
+        XCTAssertFalse(drive.canConnect(clientID: "me"))
+        XCTAssertTrue(drive.heldByOther(clientID: "me"))
+        XCTAssertFalse(drive.heldByOther(clientID: "studio-1234"))
+        XCTAssertEqual(drive.holder?.label, "alice on Studio Mac")
+        XCTAssertEqual(drive.takeover?.requesterLabel, "bob on Booth Mac")
+        XCTAssertEqual(drive.takeover?.remainingMs, 27000)
+    }
+
+    func testTakeoverAndSessionStatusDecoding() throws {
+        let d = JSONDecoder(); d.keyDecodingStrategy = .convertFromSnakeCase
+        let st = try d.decode(TakeoverStatus.self, from: """
+        {"state":"declined","message":"Still exporting","holder":{"user":"alice","read_only":false,"attached":true},
+         "request":{"id":"t","by_user":"bob","force":false,"state":"declined","remaining_ms":0},"lease":{"state":"active","epoch":3}}
+        """.data(using: .utf8)!)
+        XCTAssertEqual(st.state, "declined")
+        XCTAssertEqual(st.message, "Still exporting")
+        XCTAssertEqual(st.holder?.label, "alice")
+        let ss = try d.decode(SessionStatusInfo.self, from: """
+        {"active":false,"closed_reason":"taken_over","taken_over":{"by":"bob","by_client":"Booth Mac","forced":true,"from":"alice"}}
+        """.data(using: .utf8)!)
+        XCTAssertFalse(ss.active)
+        XCTAssertEqual(ss.closedReason, "taken_over")
+        XCTAssertEqual(ss.takenOverBy, "bob on Booth Mac")
+    }
+
+    func testRepairOutputClassification() {
+        let clean = """
+        Started file system repair on disk4s1 DRSMOKE
+        ** Phase 1 - Preparing FAT
+        ** Phase 2 - Checking Directories
+        ** Phase 3 - Checking for Orphan Clusters
+        12 files, 261856 KiB free (523712 clusters)
+        File system check exit code is 0
+        Finished file system repair on disk4s1 DRSMOKE
+        """
+        XCTAssertTrue(Repairer.classify(status: 0, output: clean) == (true, false, false))
+        let dirtyOnly = clean.replacingOccurrences(of: "12 files", with: "MARK FILE SYSTEM CLEAN? yes\n***** FILE SYSTEM WAS MODIFIED *****\n12 files")
+        XCTAssertTrue(Repairer.classify(status: 0, output: dirtyOnly) == (true, false, false), "clearing the dirty flag alone is routine")
+        let fixed = clean.replacingOccurrences(of: "12 files", with: "Cluster chain starting at 7 continues with cluster out of range\nTruncate? yes\nLost cluster chain at cluster 9\nReclaim? yes\n***** FILE SYSTEM WAS MODIFIED *****\n12 files")
+        XCTAssertTrue(Repairer.classify(status: 0, output: fixed) == (true, true, false))
+        XCTAssertTrue(Repairer.classify(status: 0, output: "Checking volume\nThe volume EXFATG was repaired successfully.\n") == (true, true, false))
+        XCTAssertTrue(Repairer.classify(status: 1, output: "File system check exit code is 8\nError: -69845: File system verify or repair failed") == (false, false, false))
+        XCTAssertTrue(Repairer.classify(status: 1, output: "Unable to unmount volume for repair") == (false, false, true))
+        let vols = [Repairer.VolumeResult(bsd: "disk4s1", name: "A", ok: true, repaired: false, busy: false, output: "")]
+        XCTAssertEqual(Repairer.summarize(vols), .healthy)
+        XCTAssertEqual(Repairer.summarize(vols + [.init(bsd: "disk4s2", name: "B", ok: true, repaired: true, busy: false, output: "")]), .repaired)
+        XCTAssertEqual(Repairer.summarize(vols + [.init(bsd: "disk4s2", name: "B", ok: false, repaired: false, busy: true, output: "")]), .busy)
+        XCTAssertEqual(Repairer.summarize(vols + [.init(bsd: "disk4s2", name: "B", ok: false, repaired: false, busy: false, output: "")]), .failed)
+        XCTAssertEqual(Repairer.summarize([]), .nothingToCheck)
+    }
+
+    func testRepairCandidatesSkipEFIAndFindSuperfloppy() {
+        let gpt: [String: Any] = ["AllDisksAndPartitions": [[
+            "DeviceIdentifier": "disk4", "Content": "GUID_partition_scheme",
+            "Partitions": [
+                ["DeviceIdentifier": "disk4s1", "Content": "EFI", "VolumeName": "EFI"],
+                ["DeviceIdentifier": "disk4s2", "Content": "Microsoft Basic Data", "VolumeName": "EXFATG"],
+            ],
+        ]]]
+        XCTAssertEqual(Repairer.candidateVolumes(inList: gpt).map { $0.bsd }, ["disk4s2"])
+        let mbr: [String: Any] = ["AllDisksAndPartitions": [[
+            "DeviceIdentifier": "disk5", "Content": "FDisk_partition_scheme",
+            "Partitions": [["DeviceIdentifier": "disk5s1", "Content": "DOS_FAT_32", "VolumeName": "DJUSB"]],
+        ]]]
+        XCTAssertEqual(Repairer.candidateVolumes(inList: mbr).map { $0.name }, ["DJUSB"])
+        let bare: [String: Any] = ["AllDisksAndPartitions": [["DeviceIdentifier": "disk6", "Content": "", "VolumeName": "RAWFAT"]]]
+        XCTAssertEqual(Repairer.candidateVolumes(inList: bare).map { $0.bsd }, ["disk6"])
+        XCTAssertTrue(Repairer.isCheckableFilesystem(["FilesystemType": "msdos"]))
+        XCTAssertTrue(Repairer.isCheckableFilesystem(["FilesystemType": "exfat"]))
+        XCTAssertFalse(Repairer.isCheckableFilesystem(["FilesystemType": "apfs"]))
     }
 
     func testReadOnlyDriveCannotConnectWritableButCanConnectReadOnly() throws {

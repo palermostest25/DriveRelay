@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -293,7 +294,7 @@ func runConnect(ctx context.Context, c *client.Client, cfg *config, ev events, d
 	if readOnly {
 		mode = "read"
 	}
-	att, err := c.AttachWithMode(ctx, d.ID, cfg.ClientID, mode)
+	att, err := c.AttachAs(ctx, d.ID, cfg.ClientID, mode, clientName())
 	if err != nil {
 		ev.emit("error", "error: "+err.Error(), map[string]any{"error": err.Error(), "stage": "attach"})
 		return 1
@@ -314,7 +315,7 @@ func runConnect(ctx context.Context, c *client.Client, cfg *config, ev events, d
 		if clean {
 			ev.emit("released", "released; the drive is free and its data is flushed on the server", map[string]any{"clean": true})
 		} else {
-			ev.emit("released", "emergency disconnect: drive is fenced; an administrator must Recover and Check it", map[string]any{"clean": false})
+			ev.emit("released", "disconnected without a clean eject: the drive will be checked and repaired the next time it is connected", map[string]any{"clean": false})
 		}
 	}()
 
@@ -322,6 +323,18 @@ func runConnect(ctx context.Context, c *client.Client, cfg *config, ev events, d
 	if err != nil {
 		ev.emit("error", "error: "+err.Error(), map[string]any{"error": err.Error(), "stage": "bridge"})
 		return 1
+	}
+	var dataPlaneLost atomic.Value // error that made the bridge give up, if any
+	br.OnEvent = func(kind string, err error) {
+		switch kind {
+		case "reconnecting":
+			ev.emit("reconnecting", fmt.Sprintf("network dropped (%v); reconnecting, the drive stays mounted…", err), map[string]any{"error": fmt.Sprint(err)})
+		case "reconnected":
+			ev.emit("reconnected", "reconnected; nothing was lost", nil)
+		case "lost":
+			dataPlaneLost.Store(err)
+			ev.emit("data_plane_lost", fmt.Sprintf("could not reconnect: %v", err), map[string]any{"error": fmt.Sprint(err)})
+		}
 	}
 	bctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -355,7 +368,7 @@ func runConnect(ctx context.Context, c *client.Client, cfg *config, ev events, d
 					}
 					fails = 0
 				case errors.As(err, &ae) && ae.Status == 409:
-					lost <- fmt.Errorf("lease lost: %v", err)
+					lost <- whyLost(bctx, c, att.Session.ID, err)
 					return
 				default:
 					fails++
@@ -366,9 +379,49 @@ func runConnect(ctx context.Context, c *client.Client, cfg *config, ev events, d
 		}
 	}()
 
+	// Takeover requests from other computers. The GUI decides what to do (eject and hand
+	// over, or ask the person); the terminal client just warns.
+	go func() {
+		t := time.NewTicker(2 * time.Second)
+		defer t.Stop()
+		shown := ""
+		for {
+			select {
+			case <-bctx.Done():
+				return
+			case <-t.C:
+			}
+			sctx, sc := context.WithTimeout(bctx, 5*time.Second)
+			st, err := c.SessionStatus(sctx, att.Session.ID)
+			sc()
+			if err != nil {
+				continue
+			}
+			switch {
+			case st.Takeover != nil && st.Takeover.ID+fmt.Sprint(st.Takeover.Force) != shown:
+				shown = st.Takeover.ID + fmt.Sprint(st.Takeover.Force)
+				who := st.Takeover.ByUser
+				if st.Takeover.ByClientName != "" {
+					who += " (" + st.Takeover.ByClientName + ")"
+				}
+				secs := st.Takeover.RemainingMs / 1000
+				ev.emit("takeover_requested", fmt.Sprintf("%s wants this drive; eject it within %ds or it will be handed over", who, max(secs, 0)),
+					map[string]any{"id": st.Takeover.ID, "by_user": st.Takeover.ByUser, "by_client_name": st.Takeover.ByClientName,
+						"force": st.Takeover.Force, "remaining_ms": st.Takeover.RemainingMs})
+			case st.Takeover == nil && shown != "":
+				shown = ""
+				ev.emit("takeover_cleared", "", nil)
+			}
+		}
+	}()
+
 	port := br.Port()
 	ev.emit("attached", fmt.Sprintf("connected to %q (epoch %d, %s); authenticated tunnel on 127.0.0.1:%d", d.Name, att.Session.Epoch, mode, port),
-		map[string]any{"drive": d.Name, "drive_id": d.ID, "serial": d.USBSerial, "epoch": att.Session.Epoch, "mode": mode, "port": port, "resumed": att.Session.Resumed})
+		map[string]any{"drive": d.Name, "drive_id": d.ID, "serial": d.USBSerial, "epoch": att.Session.Epoch, "mode": mode, "port": port,
+			"resumed": att.Session.Resumed, "needs_check": att.Session.NeedsCheck, "recovered": att.Session.Recovered, "session_id": att.Session.ID})
+	if att.Session.NeedsCheck {
+		ev.emit("needs_check", "the drive was not ejected cleanly last time; check it (macOS: diskutil repairVolume) before relying on it", nil)
+	}
 
 	// macOS usbip-macos stays running for the life of the attachment (exit == detached);
 	// Linux `usbip attach` exits after handing the connection to the kernel.
@@ -411,18 +464,22 @@ func runConnect(ctx context.Context, c *client.Client, cfg *config, ev events, d
 	case <-emergency:
 		clean = false
 		exit = 1
-		ev.emit("emergency", "emergency disconnect requested: the drive will be fenced and must be recovered by an administrator", nil)
+		ev.emit("emergency", "emergency disconnect requested: the drive will be checked and repaired the next time it is connected", nil)
 	case err := <-lost:
 		clean = false
 		exit = 1
-		ev.emit("lease_lost", "error: "+err.Error(), map[string]any{"error": err.Error()})
+		emitLost(ev, err)
 	case err := <-childDone:
 		child = nil
 		if err != nil || persistentClient {
 			// The device went away underneath us (server dropped the connection, or the client crashed).
 			clean = false
 			exit = 1
-			ev.emit("usbip_exited", fmt.Sprintf("USB/IP client exited (%v)", err), map[string]any{"error": fmt.Sprint(err)})
+			reason := "usbip"
+			if dp, _ := dataPlaneLost.Load().(error); dp != nil {
+				reason = "network"
+			}
+			ev.emit("usbip_exited", fmt.Sprintf("USB/IP client exited (%v)", err), map[string]any{"error": fmt.Sprint(err), "reason": reason})
 		} else {
 			// Linux `usbip attach` hands the socket to the kernel (vhci-hcd) and exits successfully.
 			// The attachment lives on in the kernel until the bridge connection closes.
@@ -431,7 +488,7 @@ func runConnect(ctx context.Context, c *client.Client, cfg *config, ev events, d
 			case err := <-lost:
 				clean = false
 				exit = 1
-				ev.emit("lease_lost", "error: "+err.Error(), map[string]any{"error": err.Error()})
+				emitLost(ev, err)
 			}
 		}
 	}
@@ -470,4 +527,51 @@ func reorder(args []string) []string {
 		}
 	}
 	return append(flags, pos...)
+}
+
+// clientName is how this computer is shown to others ("in use by alice on Studio Mac").
+func clientName() string {
+	if n := strings.TrimSpace(os.Getenv("DRIVERELAY_CLIENT_NAME")); n != "" {
+		return n
+	}
+	h, _ := os.Hostname()
+	return strings.TrimSuffix(h, ".local")
+}
+
+// leaseLostError says why the server ended this session.
+type leaseLostError struct {
+	reason, by string
+	err        error
+}
+
+func (e *leaseLostError) Error() string {
+	if e.reason == "taken_over" {
+		return fmt.Sprintf("%s took over this drive", e.by)
+	}
+	return fmt.Sprintf("lease lost: %v", e.err)
+}
+
+func whyLost(ctx context.Context, c *client.Client, sessionID string, err error) error {
+	le := &leaseLostError{err: err}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if st, serr := c.SessionStatus(sctx, sessionID); serr == nil {
+		le.reason = st.ClosedReason
+		if st.TakenOver != nil {
+			le.by = fmt.Sprint(st.TakenOver["by"])
+			if n, _ := st.TakenOver["by_client"].(string); n != "" {
+				le.by += " (" + n + ")"
+			}
+		}
+	}
+	return le
+}
+
+func emitLost(ev events, err error) {
+	kv := map[string]any{"error": err.Error()}
+	var le *leaseLostError
+	if errors.As(err, &le) {
+		kv["reason"], kv["by"] = le.reason, le.by
+	}
+	ev.emit("lease_lost", "error: "+err.Error(), kv)
 }

@@ -4,18 +4,11 @@ package client
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"crypto/tls"
-	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -132,12 +125,14 @@ type TunnelInfo struct {
 }
 
 type Session struct {
-	ID      string `json:"session_id"`
-	DriveID string `json:"drive_id"`
-	Epoch   int64  `json:"epoch"`
-	Mode    string `json:"mode"`
-	Token   string `json:"session_token"`
-	Resumed bool   `json:"resumed"`
+	ID         string `json:"session_id"`
+	DriveID    string `json:"drive_id"`
+	Epoch      int64  `json:"epoch"`
+	Mode       string `json:"mode"`
+	Token      string `json:"session_token"`
+	Resumed    bool   `json:"resumed"`
+	NeedsCheck bool   `json:"needs_check"`
+	Recovered  bool   `json:"recovered"`
 }
 
 type Attachment struct {
@@ -150,11 +145,45 @@ func (c *Client) Attach(ctx context.Context, driveID, clientID string) (*Attachm
 }
 
 func (c *Client) AttachWithMode(ctx context.Context, driveID, clientID, mode string) (*Attachment, error) {
+	return c.AttachAs(ctx, driveID, clientID, mode, "")
+}
+
+// AttachAs attaches and tells the server a human-readable name for this computer, shown
+// to anyone else who wants the drive.
+func (c *Client) AttachAs(ctx context.Context, driveID, clientID, mode, clientName string) (*Attachment, error) {
 	if mode == "" {
 		mode = "write"
 	}
 	var a Attachment
-	return &a, c.Do(ctx, "POST", "/api/v1/drives/"+driveID+"/attach", map[string]string{"client_id": clientID, "mode": mode}, &a)
+	return &a, c.Do(ctx, "POST", "/api/v1/drives/"+driveID+"/attach",
+		map[string]string{"client_id": clientID, "mode": mode, "client_name": clientName}, &a)
+}
+
+// TakeoverRequest is a pending request by someone else for the drive this session holds.
+type TakeoverRequest struct {
+	ID           string `json:"id"`
+	ByUser       string `json:"by_user"`
+	ByClientName string `json:"by_client_name"`
+	Force        bool   `json:"force"`
+	DeadlineMs   int64  `json:"deadline_ms"`
+	RemainingMs  int64  `json:"remaining_ms"`
+}
+
+// SessionStatus is what the holder polls: takeover requests, and why the session ended.
+type SessionStatus struct {
+	Active       bool             `json:"active"`
+	ClosedReason string           `json:"closed_reason"`
+	Takeover     *TakeoverRequest `json:"takeover"`
+	TakenOver    map[string]any   `json:"taken_over"`
+}
+
+func (c *Client) SessionStatus(ctx context.Context, sessionID string) (*SessionStatus, error) {
+	var s SessionStatus
+	return &s, c.Do(ctx, "GET", "/api/v1/sessions/"+sessionID+"/status", nil, &s)
+}
+
+func (c *Client) DeclineTakeover(ctx context.Context, sessionID, reason string) error {
+	return c.Do(ctx, "POST", "/api/v1/sessions/"+sessionID+"/takeover/decline", map[string]string{"reason": reason}, nil)
 }
 
 func (c *Client) Heartbeat(ctx context.Context, sessionID string) error {
@@ -163,129 +192,4 @@ func (c *Client) Heartbeat(ctx context.Context, sessionID string) error {
 
 func (c *Client) Release(ctx context.Context, sessionID string, clean bool) error {
 	return c.Do(ctx, "POST", "/api/v1/sessions/"+sessionID+"/release", map[string]bool{"clean": clean}, nil)
-}
-
-// Bridge exposes the authenticated TLS data plane on a loopback TCP port so an unmodified
-// local USB/IP client can connect to it. The server certificate is pinned by SHA-256.
-type Bridge struct {
-	ln  net.Listener
-	att *Attachment
-
-	mu    sync.Mutex
-	conns map[net.Conn]struct{}
-}
-
-func NewBridge(att *Attachment) (*Bridge, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, err
-	}
-	return &Bridge{ln: ln, att: att, conns: map[net.Conn]struct{}{}}, nil
-}
-
-func (b *Bridge) Port() int { return b.ln.Addr().(*net.TCPAddr).Port }
-
-func (b *Bridge) dialTunnel(ctx context.Context) (net.Conn, error) {
-	t := b.att.Tunnel
-	pin := strings.ToLower(t.CertSHA256)
-	d := tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 10 * time.Second},
-		Config: &tls.Config{
-			InsecureSkipVerify: true, // verification is by pin below; the cert is self-signed by design
-			MinVersion:         tls.VersionTLS13,
-			VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error {
-				if len(raw) == 0 {
-					return errors.New("no server certificate")
-				}
-				sum := sha256.Sum256(raw[0])
-				if hex.EncodeToString(sum[:]) != pin {
-					return errors.New("server certificate does not match the pinned fingerprint; refusing to connect")
-				}
-				return nil
-			},
-		},
-	}
-	c, err := d.DialContext(ctx, "tcp", net.JoinHostPort(t.Host, fmt.Sprint(t.Port)))
-	if err != nil {
-		return nil, err
-	}
-	if _, err := fmt.Fprintf(c, "DRTUN1 %s\n", b.att.Session.Token); err != nil {
-		c.Close()
-		return nil, err
-	}
-	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
-	line, err := readLine(c)
-	_ = c.SetReadDeadline(time.Time{})
-	if err != nil {
-		c.Close()
-		return nil, err
-	}
-	if line != "OK" {
-		c.Close()
-		return nil, fmt.Errorf("server refused data plane: %s", strings.TrimPrefix(line, "ERR "))
-	}
-	return c, nil
-}
-
-func readLine(c net.Conn) (string, error) {
-	var buf []byte
-	one := make([]byte, 1)
-	for len(buf) < 256 {
-		if _, err := c.Read(one); err != nil {
-			return "", err
-		}
-		if one[0] == '\n' {
-			return string(buf), nil
-		}
-		buf = append(buf, one[0])
-	}
-	return "", errors.New("handshake line too long")
-}
-
-// Run accepts local connections until ctx is cancelled, piping each through the tunnel.
-func (b *Bridge) Run(ctx context.Context, onErr func(error)) {
-	go func() { <-ctx.Done(); b.ln.Close(); b.closeAll() }()
-	for {
-		lc, err := b.ln.Accept()
-		if err != nil {
-			return
-		}
-		go func() {
-			defer lc.Close()
-			rc, err := b.dialTunnel(ctx)
-			if err != nil {
-				if onErr != nil {
-					onErr(err)
-				}
-				return
-			}
-			defer rc.Close()
-			b.track(lc, rc, true)
-			defer b.track(lc, rc, false)
-			done := make(chan struct{}, 2)
-			go func() { _, _ = io.Copy(rc, lc); done <- struct{}{} }()
-			go func() { _, _ = io.Copy(lc, rc); done <- struct{}{} }()
-			<-done
-		}()
-	}
-}
-
-func (b *Bridge) track(a, c net.Conn, add bool) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for _, x := range []net.Conn{a, c} {
-		if add {
-			b.conns[x] = struct{}{}
-		} else {
-			delete(b.conns, x)
-		}
-	}
-}
-
-func (b *Bridge) closeAll() {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	for c := range b.conns {
-		c.Close()
-	}
 }

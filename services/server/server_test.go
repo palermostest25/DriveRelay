@@ -302,17 +302,35 @@ func TestExpiryFencesAndRecovery(t *testing.T) {
 	defer c.Close()
 	// No heartbeats and no import: the lease expires, is fenced, and the data plane is cut.
 	time.Sleep(1500 * time.Millisecond)
-	m := e.expect(409, e.admin, "POST", "/api/v1/drives/"+drive+"/attach", map[string]any{"client_id": "mac-2"})
-	if !strings.Contains(fmt.Sprint(m["error"]), "fenced") {
-		t.Fatalf("expected fenced message, got %v", m)
-	}
 	if e.app.live(drive) != nil {
 		t.Fatal("data plane must be torn down on fencing")
 	}
-	if dr := e.expect(200, e.admin, "GET", "/api/v1/drives/"+drive, nil); dr["needs_check"] != true {
-		t.Fatal("fenced drive must be flagged needs_check")
+	dr := e.expect(200, e.admin, "GET", "/api/v1/drives/"+drive, nil)
+	if dr["needs_check"] != true || dr["lease"].(map[string]any)["state"] != "fenced" {
+		t.Fatalf("expired lease must be fenced and flagged needs_check: %v", dr["lease"])
 	}
 	e.expect(409, e.admin, "POST", "/api/v1/drives/"+drive+"/snapshots", nil) // nothing runs on a fenced drive
+
+	// The next connection recovers it without an admin and is told to check and repair.
+	att := e.expect(201, e.admin, "POST", "/api/v1/drives/"+drive+"/attach", map[string]any{"client_id": "mac-2", "client_name": "Booth Mac"})
+	sess := att["session"].(map[string]any)
+	if sess["recovered"] != true || sess["needs_check"] != true {
+		t.Fatalf("attach to a fenced drive should auto-recover and ask for a check: %v", sess)
+	}
+	if h := e.expect(200, e.admin, "GET", "/api/v1/drives/"+drive, nil)["holder"].(map[string]any); h["client_name"] != "Booth Mac" {
+		t.Fatalf("holder should be shown: %v", h)
+	}
+	// The client's filesystem repair report clears the flag.
+	e.expect(200, e.admin, "POST", "/api/v1/drives/"+drive+"/check-result", map[string]any{"ok": true, "repaired": true, "detail": "fsck_msdos: repaired"})
+	if dr := e.expect(200, e.admin, "GET", "/api/v1/drives/"+drive, nil); dr["needs_check"] != false {
+		t.Fatal("a successful client repair must clear needs_check")
+	}
+	e.expect(200, e.admin, "POST", "/api/v1/sessions/"+sess["session_id"].(string)+"/release", map[string]any{"clean": true})
+
+	// The explicit admin path still works.
+	s3, _ := e.attach(e.admin, drive, "mac-3", 201)
+	_ = s3
+	time.Sleep(1500 * time.Millisecond)
 	e.expect(200, e.admin, "POST", "/api/v1/drives/"+drive+"/recover", nil)
 	e.expect(200, e.admin, "POST", "/api/v1/drives/"+drive+"/check", nil)
 	if dr := e.expect(200, e.admin, "GET", "/api/v1/drives/"+drive, nil); dr["needs_check"] != false {
@@ -433,9 +451,13 @@ func TestRestartFencesAttachedDrives(t *testing.T) {
 	e.attach(e.admin, drive, "mac", 201)
 	e.app.closeLive(drive) // the in-memory data plane vanishes on restart
 	e.app.recoverAfterRestart(context.Background())
-	m := e.expect(409, e.admin, "POST", "/api/v1/drives/"+drive+"/attach", map[string]any{"client_id": "mac"})
-	if !strings.Contains(fmt.Sprint(m["error"]), "fenced") {
-		t.Fatalf("restart must fence an attached drive: %v", m)
+	if dr := e.expect(200, e.admin, "GET", "/api/v1/drives/"+drive, nil); dr["lease"].(map[string]any)["state"] != "fenced" || dr["needs_check"] != true {
+		t.Fatalf("restart must fence an attached drive: %v", dr["lease"])
+	}
+	// Reconnecting after the restart just works, and asks for a filesystem check.
+	m := e.expect(201, e.admin, "POST", "/api/v1/drives/"+drive+"/attach", map[string]any{"client_id": "mac"})
+	if s := m["session"].(map[string]any); s["recovered"] != true || s["needs_check"] != true {
+		t.Fatalf("reconnect after restart should auto-recover and request a check: %v", s)
 	}
 }
 

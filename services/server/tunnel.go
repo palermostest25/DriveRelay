@@ -27,6 +27,10 @@ import (
 // sends one line "DRTUN1 <session-token>\n". On success the server answers "OK\n" and the
 // connection then carries exactly one USB/IP request (device list, or import followed by
 // the URB stream). The raw USB/IP port is never exposed.
+//
+// "DRTUN1 <session-token> RESUME\n" continues the URB stream of the session's existing
+// import after a network drop, with no new import and no device reset; the client resends
+// every request it has no reply for and the server answers each exactly once.
 type Tunnel struct {
 	app         *App
 	cfg         *tls.Config
@@ -140,11 +144,12 @@ func (t *Tunnel) handle(ctx context.Context, c net.Conn) {
 	if err != nil {
 		return
 	}
-	token, ok := strings.CutPrefix(line, "DRTUN1 ")
-	if !ok {
+	fields := strings.Fields(line)
+	if len(fields) < 2 || len(fields) > 3 || fields[0] != "DRTUN1" || (len(fields) == 3 && fields[2] != "RESUME") {
 		fail("bad handshake")
 		return
 	}
+	token, resume := fields[1], len(fields) == 3
 	s, err := a.sessionByToken(ctx, token)
 	if err != nil {
 		fail("invalid session")
@@ -158,6 +163,13 @@ func (t *Tunnel) handle(ctx context.Context, c net.Conn) {
 	if lv == nil || lv.sessionID != s.ID {
 		fail("session has no active device")
 		return
+	}
+	var resumeURB *usbip.URBSession
+	if resume {
+		if resumeURB = lv.urbSession(); resumeURB == nil {
+			fail("nothing to resume")
+			return
+		}
 	}
 	_ = c.SetDeadline(time.Time{})
 	if _, err := fmt.Fprint(c, "OK\n"); err != nil {
@@ -174,6 +186,10 @@ func (t *Tunnel) handle(ctx context.Context, c net.Conn) {
 
 	view := &connView{lv: lv, att: att}
 	srv := usbip.NewServer(view, a.log.With("drive", s.DriveID, "session", s.ID))
+	if resume {
+		lv.takeover(att)
+		view.imported.Store(true)
+	}
 
 	// While this connection is imported and alive, it vouches for the lease.
 	go func() {
@@ -195,6 +211,10 @@ func (t *Tunnel) handle(ctx context.Context, c net.Conn) {
 			}
 		}
 	}()
+	if resume {
+		_ = srv.ResumeConn(cctx, c, lv.dev, resumeURB, c.RemoteAddr().String())
+		return
+	}
 	_ = srv.ServeConn(cctx, c, c.RemoteAddr().String())
 }
 
@@ -209,6 +229,8 @@ type connView struct {
 func (v *connView) ListDevices() []*usbip.MassStorageDevice {
 	return []*usbip.MassStorageDevice{v.lv.dev}
 }
+
+func (v *connView) BindURBSession(_ string, s *usbip.URBSession) { v.lv.setURB(s) }
 
 func (v *connView) AcquireDevice(id string) (*usbip.MassStorageDevice, func(), error) {
 	if id != busID {

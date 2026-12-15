@@ -1,16 +1,83 @@
 #!/usr/bin/env python3
 """macOS CI: real USB attach, write, native DiskArbitration eject, release, reconnect & verify
-for BOTH FAT32+MBR AND exFAT+GPT AND Read-Only (-readonly) using the shipped DriveRelay.app."""
+for BOTH FAT32+MBR AND exFAT+GPT AND Read-Only (-readonly) using the shipped DriveRelay.app;
+then network drops mid-copy, hand-over between computers and automatic repair."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import plistlib
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
+
+
+class DropProxy:
+    """TCP proxy in front of the tunnel port that can cut every connection at once (RST),
+    like a Wi-Fi drop."""
+
+    def __init__(self, listen_port, target_port):
+        self.target_port = target_port
+        self.lock = threading.Lock()
+        self.pairs = []
+        self.drops = 0
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.listener.bind(("127.0.0.1", listen_port))
+        self.listener.listen(64)
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            try:
+                client, _ = self.listener.accept()
+            except OSError:
+                return
+            try:
+                upstream = socket.create_connection(("127.0.0.1", self.target_port))
+            except OSError:
+                client.close()
+                continue
+            for sock in (client, upstream):
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            with self.lock:
+                self.pairs.append((client, upstream))
+            threading.Thread(target=self._pump, args=(client, upstream), daemon=True).start()
+            threading.Thread(target=self._pump, args=(upstream, client), daemon=True).start()
+
+    @staticmethod
+    def _pump(src, dst):
+        try:
+            while True:
+                data = src.recv(65536)
+                if not data:
+                    break
+                dst.sendall(data)
+        except OSError:
+            pass
+        for sock in (src, dst):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def drop_all(self):
+        with self.lock:
+            pairs, self.pairs = self.pairs, []
+            self.drops += 1
+        for pair in pairs:
+            for sock in pair:
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    sock.close()
+                except OSError:
+                    pass
 
 
 def eventually(check, description, timeout=45):
@@ -91,9 +158,11 @@ def main():
             except OSError:
                 return False
 
+        # Clients reach the tunnel through DropProxy (13243 -> 13242) so Suite 3 can cut the network.
+        proxy = DropProxy(13243, 13242)
         env = dict(os.environ, DRIVERELAY_DATA=work, DRIVERELAY_ADMIN_PASSWORD="ci-usb-smoke-password",
                    DRIVERELAY_API_ADDR="127.0.0.1:18080", DRIVERELAY_TUNNEL_ADDR="127.0.0.1:13242",
-                   DRIVERELAY_TUNNEL_HOST="127.0.0.1")
+                   DRIVERELAY_TUNNEL_HOST="127.0.0.1", DRIVERELAY_TUNNEL_PORT="13243")
         with open(Path(work) / "server.log", "w+") as server_log:
             server = subprocess.Popen([str(server_binary)], env=env, stdout=server_log, stderr=subprocess.STDOUT)
             try:
@@ -252,6 +321,79 @@ def main():
                 names = [e["name"] for e in browse["entries"]]
                 assert "exfat-gpt-check.txt" in names, f"Server fsbrowse did not see macOS-written exFAT file: {browse}"
                 print("PASS Suite 2c: Server pure-Go fsbrowse read back macOS-written file inside GPT+exFAT image!")
+                # --- Suite 3: network drops in the middle of a copy; the drive stays mounted ---
+                payload = os.urandom(24 * 1024 * 1024)
+                digest = hashlib.sha256(payload).hexdigest()
+
+                def drop_cycle(disk, part_dev, mountpoint, whole_info, part_info):
+                    target = mountpoint / "PIONEER/drop-test.bin"
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    done = threading.Event()
+
+                    def cutter():
+                        time.sleep(0.2)
+                        while not done.is_set() or proxy.drops < 3:
+                            proxy.drop_all()
+                            print(f"network drop #{proxy.drops}", flush=True)
+                            time.sleep(0.6)
+                            if proxy.drops >= 8:
+                                break
+
+                    proxy.drops = 0
+                    t = threading.Thread(target=cutter)
+                    t.start()
+                    try:
+                        with target.open("wb") as out:
+                            for i in range(0, len(payload), 1024 * 1024):
+                                out.write(payload[i:i + 1024 * 1024])
+                                out.flush()
+                                os.fsync(out.fileno())
+                    finally:
+                        done.set()
+                        t.join()
+                    assert proxy.drops >= 3, proxy.drops
+                    # Still the same mounted disk, still usable.
+                    assert Path(mountpoint).is_dir()
+                    (mountpoint / "PIONEER/after-drops.txt").write_text("still here\n")
+                    return False
+
+                def drop_verify(disk, part_dev, mountpoint, whole_info, part_info):
+                    got = hashlib.sha256((mountpoint / "PIONEER/drop-test.bin").read_bytes()).hexdigest()
+                    assert got == digest, f"data written across network drops is corrupt: {got} != {digest}"
+                    assert (mountpoint / "PIONEER/after-drops.txt").read_text() == "still here\n"
+                    return False
+
+                run_cycle(fat_drive, "DRSMOKE", "fat32-network-drops", drop_cycle)
+                log = (Path(work) / "fat32-network-drops.log").read_text()
+                events = []
+                for line in log.splitlines():
+                    try:
+                        events.append(json.loads(line).get("event"))
+                    except (ValueError, AttributeError):
+                        pass
+                assert "reconnected" in events, f"engine never reported a reconnect: {events}"
+                assert "usbip_exited" not in events and "data_plane_lost" not in events, events
+                run_cycle(fat_drive, "DRSMOKE", "fat32-after-drops", drop_verify)
+                print(f"PASS Suite 3: {proxy.drops} network drops mid-copy; drive stayed mounted, 24 MiB intact after reconnect")
+
+                # --- Suite 4: the app's ConnectionManager: hand-over to another Mac, automatic repair ---
+                live_env = dict(os.environ, DRIVERELAY_LIVE_SERVER=base, DRIVERELAY_LIVE_TOKEN=token,
+                                DRIVERELAY_LIVE_DRIVE=fat_drive["id"], DRIVERELAY_LIVE_VOLUME="DRSMOKE",
+                                DRIVERELAY_ENGINE=str(engine), DRIVERELAY_TEST_APP=str(app))
+                try:
+                    subprocess.run(
+                        ["swift", "test", "--filter", "LiveConnectionTests"],
+                        cwd=str(Path(__file__).resolve().parents[1]),
+                        env=live_env,
+                        check=True,
+                        timeout=600,
+                    )
+                except Exception:
+                    dump_usb_diagnostics(fat_drive["usb_serial"], fat_drive["id"], api)
+                    raise
+                final = api(f'/api/v1/drives/{fat_drive["id"]}')
+                assert final["lease"]["state"] == "free" and not final["needs_check"], final
+                print("PASS Suite 4: hand-over (decline + forced with a file open) and automatic recover + repair, no admin step")
                 print("PASS: ALL macOS 26 end-to-end virtual USB tests succeeded!")
             finally:
                 server.terminate()

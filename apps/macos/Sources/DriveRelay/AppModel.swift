@@ -42,6 +42,19 @@ final class AppModel: ObservableObject {
             lock.lock(); _cancelled = true; lock.unlock()
         }
     }
+    /// This Mac asking someone else for a drive.
+    struct TakeoverProgress: Equatable {
+        var driveID: String
+        var driveName: String
+        var holder: String
+        var force: Bool
+        var state: String          // pending, declined, busy, failed
+        var message: String?
+        var remaining: Int?
+    }
+    @Published var takeover: TakeoverProgress?
+    private var takeoverTask: Task<Void, Never>?
+
     private var replicationCancel: CancelFlag?
     private var didAutoConnect = false
 
@@ -62,6 +75,18 @@ final class AppModel: ObservableObject {
 
     init() {
         connection.onChange = { [weak self] in Task { await self?.refresh() } }
+        connection.reconnectCheck = { [weak self] driveID in
+            guard let self else { return .stop("DriveRelay was closed.") }
+            await self.refresh()
+            guard self.serverReachable else { return .retry } // still offline: keep trying
+            guard let d = self.drives.first(where: { $0.id == driveID }) else {
+                return .stop("The drive is no longer available.")
+            }
+            if d.heldByOther(clientID: ClientID.value) {
+                return .stop("\(d.holder?.label ?? "Another computer") is using \(d.name) now.")
+            }
+            return .retry
+        }
         updater.canInterruptNow = { [weak self] in !(self?.connection.state.isActive ?? true) }
         // Re-publish child changes so views observing only the model update too.
         connection.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
@@ -163,6 +188,115 @@ final class AppModel: ObservableObject {
     func connect(_ d: Drive, readOnly: Bool = false) {
         guard let url = serverURL, let token else { return }
         connection.connect(drive: d, server: url, token: token, readOnly: readOnly)
+    }
+
+    // MARK: taking a drive over from another Mac
+
+    /// Asks whoever has the drive to hand it over, waits, then connects. Their Mac ejects safely
+    /// if it can; if they don't answer, the server hands it over when the time is up.
+    func takeOver(_ d: Drive, force: Bool = false) {
+        guard let url = serverURL, let token, !connection.state.isActive else { return }
+        takeoverTask?.cancel()
+        let holder = d.holder?.label ?? "another computer"
+        takeover = TakeoverProgress(driveID: d.id, driveName: d.name, holder: holder, force: force, state: "pending")
+        takeoverTask = Task { [weak self] in
+            let api = API(base: url, token: token)
+            do {
+                var st = try await api.requestTakeover(driveID: d.id, clientID: ClientID.value, clientName: ClientID.displayName, force: force)
+                let started = Date()
+                while !Task.isCancelled {
+                    guard let self else { return }
+                    switch st.state {
+                    case "free", "yours":
+                        self.takeover = nil
+                        await self.refresh()
+                        let fresh = self.drives.first { $0.id == d.id } ?? d
+                        self.connect(fresh)
+                        return
+                    case "declined":
+                        self.takeover?.state = "declined"
+                        self.takeover?.message = st.message ?? "They're still using it."
+                        return
+                    case "none":
+                        // Our request is gone (someone else got the drive first, or it was cancelled).
+                        self.takeover?.state = "failed"
+                        self.takeover?.message = "The request was cancelled or someone else got the drive first."
+                        return
+                    default:
+                        self.takeover?.state = st.state
+                        self.takeover?.message = st.message
+                        if let ms = st.request?.remainingMs { self.takeover?.remaining = Int((Double(ms) / 1000).rounded(.up)) }
+                        if let h = st.holder { self.takeover?.holder = h.label }
+                    }
+                    if Date().timeIntervalSince(started) > 120 {
+                        self.takeover?.state = "failed"
+                        self.takeover?.message = "No answer from the server. Try again."
+                        return
+                    }
+                    try await Task.sleep(nanoseconds: 1_000_000_000)
+                    st = try await api.takeoverStatus(driveID: d.id, clientID: ClientID.value)
+                }
+            } catch is CancellationError {
+            } catch {
+                self?.takeover?.state = "failed"
+                self?.takeover?.message = error.localizedDescription
+            }
+        }
+    }
+
+    func cancelTakeover() {
+        takeoverTask?.cancel()
+        takeoverTask = nil
+        guard let t = takeover else { return }
+        takeover = nil
+        guard let url = serverURL, let token else { return }
+        Task { try? await API(base: url, token: token).cancelTakeover(driveID: t.driveID, clientID: ClientID.value) }
+    }
+
+    func takeOverAnyway() {
+        guard let t = takeover, let d = drives.first(where: { $0.id == t.driveID }) else { return }
+        takeOver(d, force: true)
+    }
+
+    // MARK: check, repair, erase
+
+    func checkAndRepair() { connection.checkAndRepair(automatic: false) }
+
+    /// Wipes the drive (the server keeps a snapshot first) and connects it again, for a
+    /// filesystem macOS couldn't repair.
+    func eraseDrive(_ d: Drive) async {
+        guard let url = serverURL, let token else { return }
+        let a = NSAlert()
+        a.messageText = "Erase \(d.name)?"
+        a.informativeText = "Everything on the drive is erased and it is formatted as \(d.filesystem.uppercased()) again. The server keeps a snapshot of the current contents first, so this can be undone from the server. Afterwards, export your playlists from rekordbox again."
+        a.alertStyle = .warning
+        a.addButton(withTitle: "Erase")
+        a.addButton(withTitle: "Cancel")
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+
+        let wasConnected = connection.state.driveName == d.name
+        if wasConnected {
+            connection.safeDisconnect()
+            var waited = 0
+            while connection.state.isActive && waited < 60 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                waited += 1
+            }
+            if connection.state.isActive {
+                lastError = "Couldn't eject \(d.name) to erase it. Close apps using it (for example rekordbox) and try again."
+                return
+            }
+        }
+        do {
+            try await API(base: url, token: token).eraseDrive(d)
+            connection.problem = nil
+            statusNotice = "\(d.name) erased. Export your playlists from rekordbox again."
+            Notifier.post("\(d.name) erased", "It's empty and ready. Export your playlists from rekordbox again.")
+            await refresh()
+            if wasConnected, let fresh = drives.first(where: { $0.id == d.id }) { connect(fresh) }
+        } catch {
+            lastError = "Erase failed: \(error.localizedDescription)"
+        }
     }
 
     func createDrive(

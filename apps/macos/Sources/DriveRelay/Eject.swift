@@ -348,3 +348,28 @@ enum Ejector {
         return .ejected
     }
 }
+
+extension Ejector {
+    /// Last resort when another computer is taking the drive over: unmount even with files
+    /// open (apps lose their open handles, but everything already written is flushed and the
+    /// filesystem is left consistent), then eject.
+    static func forceEject(serial: String) -> Result {
+        let (disks, inspectErr) = findDisks(serial: serial)
+        if let inspectErr { return .failed(inspectErr) }
+        if disks.isEmpty { return .noDisk }
+        for d in disks {
+            let bsd = d.replacingOccurrences(of: "/dev/", with: "")
+            let u = run("/usr/sbin/diskutil", ["unmountDisk", "force", "/dev/\(bsd)"])
+            if u.status != 0 {
+                return .failed(u.output.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+            let res = ejectBSDDisk(bsd)
+            if case .failed = res {
+                // Unmounted is what matters; the device is detached right after anyway.
+                continue
+            }
+            if case .busy(let m) = res { return .failed(m) }
+        }
+        return .ejected
+    }
+}
