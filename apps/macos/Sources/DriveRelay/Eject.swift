@@ -1,4 +1,5 @@
 import Foundation
+import IOKit
 
 /// Finds the BSD whole-disk(s) macOS created for our virtual USB device and ejects them through
 /// `diskutil`, which unmounts every volume first and refuses (listing the blocking process)
@@ -11,9 +12,89 @@ enum Ejector {
         case failed(String)
     }
 
-    /// Collects whole-disk `BSD Name` entries from `ioreg -r -c IOUSBHostDevice -a` plist output
-    /// under any USB device whose serial matches. Works across macOS 13 through macOS 26+, including
-    /// virtual `IOUSBHostControllerInterface` devices where `SPUSBDataType` may be empty.
+    /// Native IOKit lookup: enumerates whole `IOMedia` objects and walks ancestor services in
+    /// `kIOServicePlane` looking for a matching USB or SCSI serial number.
+    static func findDisksViaIOKit(serial: String) -> [String] {
+        guard let matching = IOServiceMatching("IOMedia") else { return [] }
+        var iter: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(kIOMainPortDefault, matching, &iter) == KERN_SUCCESS else {
+            return []
+        }
+        defer { IOObjectRelease(iter) }
+
+        var found: [String] = []
+        while true {
+            let media = IOIteratorNext(iter)
+            if media == 0 { break }
+            defer { IOObjectRelease(media) }
+
+            guard let whole = IORegistryEntryCreateCFProperty(media, "Whole" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? Bool,
+                  whole,
+                  let bsd = IORegistryEntryCreateCFProperty(media, "BSD Name" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() as? String,
+                  bsd.hasPrefix("disk") else {
+                continue
+            }
+            if hasMatchingSerialInAncestors(entry: media, serial: serial) {
+                found.append(bsd)
+            }
+        }
+        return Array(Set(found)).sorted()
+    }
+
+    private static func hasMatchingSerialInAncestors(entry: io_registry_entry_t, serial: String) -> Bool {
+        var queue: [io_registry_entry_t] = [entry]
+        IOObjectRetain(entry)
+        var visited = Set<UInt64>()
+        defer {
+            for obj in queue { IOObjectRelease(obj) }
+        }
+
+        var idx = 0
+        while idx < queue.count && visited.count < 128 {
+            let cur = queue[idx]
+            idx += 1
+
+            var entryID: UInt64 = 0
+            if IORegistryEntryGetRegistryEntryID(cur, &entryID) == KERN_SUCCESS {
+                if !visited.insert(entryID).inserted { continue }
+            }
+
+            if entryMatchesSerial(cur, serial: serial) {
+                return true
+            }
+
+            var parentIter: io_iterator_t = 0
+            if IORegistryEntryGetParentIterator(cur, kIOServicePlane, &parentIter) == KERN_SUCCESS {
+                defer { IOObjectRelease(parentIter) }
+                while true {
+                    let parent = IOIteratorNext(parentIter)
+                    if parent == 0 { break }
+                    queue.append(parent) // ownership transferred to queue
+                }
+            }
+        }
+        return false
+    }
+
+    private static func entryMatchesSerial(_ entry: io_registry_entry_t, serial: String) -> Bool {
+        for key in ["USB Serial Number", "kUSBSerialNumberString", "Serial Number"] {
+            if let raw = IORegistryEntryCreateCFProperty(entry, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue(),
+               let s = raw as? String,
+               s.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(serial) == .orderedSame {
+                return true
+            }
+        }
+        if let raw = IORegistryEntryCreateCFProperty(entry, "Device Characteristics" as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue(),
+           let dict = raw as? [String: Any],
+           let s = dict["Serial Number"] as? String,
+           s.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(serial) == .orderedSame {
+            return true
+        }
+        return false
+    }
+
+    /// Collects whole-disk `BSD Name` entries from `ioreg -r -l -c IOUSBHostDevice -a` plist output
+    /// under any USB device whose serial matches.
     static func bsdNames(inIORegistry plist: Any, serial: String) -> [String] {
         var wholeDisks: [String] = []
         var fallbackDisks: [String] = []
@@ -21,8 +102,9 @@ enum Ejector {
             if let dict = node as? [String: Any] {
                 var m = matched
                 if !m {
-                    for key in ["USB Serial Number", "kUSBSerialNumberString"] {
-                        if let s = dict[key] as? String, s.caseInsensitiveCompare(serial) == .orderedSame {
+                    for key in ["USB Serial Number", "kUSBSerialNumberString", "Serial Number"] {
+                        if let s = dict[key] as? String,
+                           s.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare(serial) == .orderedSame {
                             m = true
                             break
                         }
@@ -64,39 +146,47 @@ enum Ejector {
         return Array(Set(out)).sorted()
     }
 
-    static func runData(_ path: String, _ args: [String]) -> (status: Int32, data: Data) {
+    static func runStdout(_ path: String, _ args: [String]) -> (status: Int32, data: Data) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return (-1, Data()) }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        return (p.terminationStatus, data)
+    }
+
+    static func run(_ path: String, _ args: [String]) -> (status: Int32, output: String) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
-        do { try p.run() } catch { return (-1, Data(error.localizedDescription.utf8)) }
+        do { try p.run() } catch { return (-1, error.localizedDescription) }
         let data = pipe.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
-        return (p.terminationStatus, data)
-    }
-
-    static func run(_ path: String, _ args: [String]) -> (status: Int32, output: String) {
-        let r = runData(path, args)
-        return (r.status, String(data: r.data, encoding: .utf8) ?? "")
+        return (p.terminationStatus, String(data: data, encoding: .utf8) ?? "")
     }
 
     static func findDisks(serial: String) -> ([String], String?) {
-        let reg = runData("/usr/sbin/ioreg", ["-r", "-c", "IOUSBHostDevice", "-a"])
+        let iokitDisks = findDisksViaIOKit(serial: serial)
+        if !iokitDisks.isEmpty { return (iokitDisks, nil) }
+
+        let reg = runStdout("/usr/sbin/ioreg", ["-r", "-l", "-c", "IOUSBHostDevice", "-a"])
         if reg.status == 0, !reg.data.isEmpty,
            let plist = try? PropertyListSerialization.propertyList(from: reg.data, options: [], format: nil) {
             let disks = bsdNames(inIORegistry: plist, serial: serial)
             if !disks.isEmpty { return (disks, nil) }
         }
-        // Fallback for older or atypical USB stacks if ioreg didn't report IOMedia directly.
-        let prof = runData("/usr/sbin/system_profiler", ["SPUSBHostDataType", "SPUSBDataType", "-json"])
+
+        let prof = runStdout("/usr/sbin/system_profiler", ["SPUSBHostDataType", "SPUSBDataType", "-json"])
         if prof.status == 0, !prof.data.isEmpty,
            let json = try? JSONSerialization.jsonObject(with: prof.data) {
             return (bsdNames(inProfiler: json, serial: serial), nil)
-        }
-        if reg.status != 0 && prof.status != 0 {
-            return ([], "Could not inspect USB devices (ioreg and system_profiler failed).")
         }
         return ([], nil)
     }
