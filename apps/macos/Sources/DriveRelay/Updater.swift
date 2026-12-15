@@ -4,7 +4,7 @@ import CryptoKit
 import Security
 import UserNotifications
 
-struct UpdateRelease: Equatable {
+struct UpdateRelease: Equatable, Sendable {
     let tag: String
     let htmlURL: URL
     let dmgURL: URL
@@ -189,7 +189,7 @@ final class Updater: ObservableObject {
         let assets: [GitHubAsset]?
     }
 
-    static func fetchReleases(from url: URL) async throws -> [GitHubRelease] {
+    nonisolated static func fetchReleases(from url: URL) async throws -> [GitHubRelease] {
         var req = URLRequest(url: url, timeoutInterval: 20)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("DriveRelay-Updater", forHTTPHeaderField: "User-Agent")
@@ -205,7 +205,7 @@ final class Updater: ObservableObject {
         return [single]
     }
 
-    static func selectUpdate(from releases: [GitHubRelease], currentVersion: String, includePrereleases: Bool) -> UpdateRelease? {
+    nonisolated static func selectUpdate(from releases: [GitHubRelease], currentVersion: String, includePrereleases: Bool) -> UpdateRelease? {
         var best: UpdateRelease?
         for rel in releases {
             if rel.draft == true { continue }
@@ -222,7 +222,7 @@ final class Updater: ObservableObject {
         return best
     }
 
-    static func parseRelease(_ rel: GitHubRelease) -> UpdateRelease? {
+    nonisolated static func parseRelease(_ rel: GitHubRelease) -> UpdateRelease? {
         guard let assets = rel.assets,
               let dmg = assets.first(where: { $0.name.hasSuffix(".dmg") }),
               let sha = assets.first(where: { $0.name == dmg.name + ".sha256" }),
@@ -245,7 +245,7 @@ final class Updater: ObservableObject {
     }
 
     /// Parses `shasum -a 256` output (`<64-hex>  <filename>`) and verifies filename match when present.
-    static func parseSHA256File(_ text: String, expectedFilename: String) -> String? {
+    nonisolated static func parseSHA256File(_ text: String, expectedFilename: String) -> String? {
         for rawLine in text.split(whereSeparator: \.isNewline) {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             if line.isEmpty { continue }
@@ -267,7 +267,7 @@ final class Updater: ObservableObject {
         return nil
     }
 
-    static func sha256Hex(of fileURL: URL) throws -> String {
+    nonisolated static func sha256Hex(of fileURL: URL) throws -> String {
         let fh = try FileHandle(forReadingFrom: fileURL)
         defer { try? fh.close() }
         var hasher = SHA256()
@@ -281,12 +281,12 @@ final class Updater: ObservableObject {
 
     // MARK: - Download, verify, stage & atomic swap
 
-    struct StagedUpdate {
+    struct StagedUpdate: Sendable {
         let stagingRoot: URL
         let appURL: URL
     }
 
-    static func checkTargetWritable(_ appURL: URL) -> String? {
+    nonisolated static func checkTargetWritable(_ appURL: URL) -> String? {
         let parent = appURL.deletingLastPathComponent()
         if appURL.path.hasPrefix("/Volumes/") {
             return "Move DriveRelay.app to /Applications before installing updates."
@@ -297,7 +297,7 @@ final class Updater: ObservableObject {
         return nil
     }
 
-    static func teamIdentifier(of appURL: URL) -> String? {
+    nonisolated static func teamIdentifier(of appURL: URL) -> String? {
         var code: SecStaticCode?
         guard SecStaticCodeCreateWithPath(appURL as CFURL, [], &code) == errSecSuccess, let code else { return nil }
         var info: CFDictionary?
@@ -310,7 +310,7 @@ final class Updater: ObservableObject {
         return team
     }
 
-    static func downloadAndStage(
+    nonisolated static func downloadAndStage(
         release: UpdateRelease,
         currentApp: URL?,
         onProgress: @escaping @Sendable (Double) -> Void,
@@ -372,7 +372,7 @@ final class Updater: ObservableObject {
         return StagedUpdate(stagingRoot: stagingRoot, appURL: stagedApp)
     }
 
-    static func verifyStagedApp(_ stagedApp: URL, currentApp: URL?) throws {
+    nonisolated static func verifyStagedApp(_ stagedApp: URL, currentApp: URL?) throws {
         guard let bundle = Bundle(url: stagedApp),
               bundle.bundleIdentifier == "app.driverelay.client" else {
             throw APIError(message: "Update bundle identifier does not match app.driverelay.client.")
@@ -394,7 +394,7 @@ final class Updater: ObservableObject {
 
     /// Atomically swaps `stagedApp` into `targetApp` (sync mode for tests when `relaunch == false`,
     /// or via a detached post-exit shell helper when `relaunch == true`).
-    static func scheduleReplaceAndRelaunch(stagedApp: URL, stagingRoot: URL, targetApp: URL, relaunch: Bool) throws {
+    nonisolated static func scheduleReplaceAndRelaunch(stagedApp: URL, stagingRoot: URL, targetApp: URL, relaunch: Bool) throws {
         if !relaunch {
             let fm = FileManager.default
             let parent = targetApp.deletingLastPathComponent()
@@ -461,7 +461,7 @@ final class Updater: ObservableObject {
         try p.run()
     }
 
-    private static func downloadFile(from url: URL, to destination: URL, expectedSize: Int64, onProgress: @escaping @Sendable (Double) -> Void) async throws {
+    nonisolated private static func downloadFile(from url: URL, to destination: URL, expectedSize: Int64, onProgress: @escaping @Sendable (Double) -> Void) async throws {
         let delegate = DownloadDelegate(expectedSize: expectedSize, onProgress: onProgress)
         let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
