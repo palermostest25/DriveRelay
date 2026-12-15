@@ -157,4 +157,70 @@ final class DriveRelayTests: XCTestCase {
         XCTAssertEqual(Ejector.bsdNames(inProfiler: obj, serial: "abc123"), ["disk4"])
         XCTAssertEqual(Ejector.bsdNames(inProfiler: obj, serial: "NOPE"), [])
     }
+
+    func testUpdaterSHA256Parsing() {
+        let valid = "fb4579db72d0e668d9f2124c8b4a0e7613dff8f9002a81656cb4497e6e2b72e1  DriveRelay-0.1.0-alpha.3.dmg\n"
+        XCTAssertEqual(
+            Updater.parseSHA256File(valid, expectedFilename: "DriveRelay-0.1.0-alpha.3.dmg"),
+            "fb4579db72d0e668d9f2124c8b4a0e7613dff8f9002a81656cb4497e6e2b72e1"
+        )
+        XCTAssertNil(Updater.parseSHA256File(valid, expectedFilename: "Other.dmg"))
+        XCTAssertNil(Updater.parseSHA256File("not-a-hash  DriveRelay-0.1.0-alpha.3.dmg", expectedFilename: "DriveRelay-0.1.0-alpha.3.dmg"))
+    }
+
+    func testUpdaterReleaseSelection() {
+        let makeRel: (String, Bool, Bool, Bool) -> Updater.GitHubRelease = { tag, draft, pre, hasSha in
+            var assets = [
+                Updater.GitHubAsset(name: "DriveRelay-\(tag.dropFirst()).dmg", size: 1000, browser_download_url: "https://example.com/\(tag).dmg"),
+            ]
+            if hasSha {
+                assets.append(Updater.GitHubAsset(name: "DriveRelay-\(tag.dropFirst()).dmg.sha256", size: 95, browser_download_url: "https://example.com/\(tag).dmg.sha256"))
+            }
+            return Updater.GitHubRelease(tag_name: tag, html_url: "https://example.com/rel/\(tag)", body: "notes", draft: draft, prerelease: pre, published_at: "2026-12-15T00:00:00Z", assets: assets)
+        }
+        let releases = [
+            makeRel("v0.2.0", true, false, true),         // draft -> skip
+            makeRel("v0.1.0-alpha.5", false, true, false), // missing sha256 -> skip
+            makeRel("v0.1.0-alpha.4", false, true, true),  // valid prerelease
+            makeRel("v0.1.0", false, false, true),         // valid stable (beats alpha.4)
+        ]
+        XCTAssertEqual(Updater.selectUpdate(from: releases, currentVersion: "0.1.0-alpha.3", includePrereleases: true)?.tag, "v0.1.0")
+        XCTAssertEqual(Updater.selectUpdate(from: [makeRel("v0.1.0-alpha.4", false, true, true)], currentVersion: "0.1.0-alpha.3", includePrereleases: false), nil)
+        XCTAssertEqual(Updater.selectUpdate(from: [makeRel("v0.1.0-alpha.4", false, true, true)], currentVersion: "0.1.0-alpha.3", includePrereleases: true)?.tag, "v0.1.0-alpha.4")
+    }
+
+    func testLiveUpdaterDownloadVerifyAndInstall() async throws {
+        guard let apiURLStr = ProcessInfo.processInfo.environment["DRIVERELAY_UPDATER_TEST_URL"],
+              let apiURL = URL(string: apiURLStr),
+              let badAPIURLStr = ProcessInfo.processInfo.environment["DRIVERELAY_UPDATER_BAD_URL"],
+              let badAPIURL = URL(string: badAPIURLStr),
+              let targetPath = ProcessInfo.processInfo.environment["DRIVERELAY_UPDATER_TARGET_APP"] else {
+            throw XCTSkip("Runs against a local HTTP release server with the shipped DMG during macOS CI")
+        }
+        let targetApp = URL(fileURLWithPath: targetPath)
+        let marker = targetApp.appendingPathComponent("Contents/Resources/OLD_VERSION_MARKER.txt")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path))
+
+        // 1. Tampered SHA-256 must be rejected and leave target untouched.
+        let badReleases = try await Updater.fetchReleases(from: badAPIURL)
+        let badRel = try XCTUnwrap(Updater.selectUpdate(from: badReleases, currentVersion: "0.1.0-alpha.1", includePrereleases: true))
+        do {
+            _ = try await Updater.downloadAndStage(release: badRel, currentApp: targetApp, onProgress: { _ in }, onStage: {})
+            XCTFail("Expected mismatched SHA-256 to fail verification")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("SHA-256"), "Unexpected error: \(error.localizedDescription)")
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: marker.path), "Failed update must not touch installed app")
+
+        // 2. Valid DMG + matching SHA-256 must verify and atomically replace the target app.
+        let goodReleases = try await Updater.fetchReleases(from: apiURL)
+        let goodRel = try XCTUnwrap(Updater.selectUpdate(from: goodReleases, currentVersion: "0.1.0-alpha.1", includePrereleases: true))
+        let staged = try await Updater.downloadAndStage(release: goodRel, currentApp: targetApp, onProgress: { _ in }, onStage: {})
+        try Updater.scheduleReplaceAndRelaunch(stagedApp: staged.appURL, stagingRoot: staged.stagingRoot, targetApp: targetApp, relaunch: false)
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: marker.path), "Old app bundle should be replaced by staged update")
+        XCTAssertEqual(UsbipComponent.status(in: targetApp), .ready, "Replaced app must keep intact signed usbip.app")
+        let verify = Ejector.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", targetApp.path])
+        XCTAssertEqual(verify.status, 0, "Replaced app failed codesign verify: \(verify.output)")
+    }
 }

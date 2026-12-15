@@ -13,11 +13,11 @@ final class AppModel: ObservableObject {
     @Published var serverReachable = true
     @Published var lastError: String?
     @Published var selectedTab: Tab = .drives
-    @Published var updateMessage: String?
     @Published var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
     @Published var usbip: UsbipComponent.Status = UsbipComponent.status()
 
     let connection = ConnectionManager()
+    let updater = Updater()
     private var timer: Timer?
     private var bag = Set<AnyCancellable>()
 
@@ -27,10 +27,15 @@ final class AppModel: ObservableObject {
 
     init() {
         connection.onChange = { [weak self] in Task { await self?.refresh() } }
-        // Re-publish connection changes so views observing only the model update too.
+        updater.canInterruptNow = { [weak self] in !(self?.connection.state.isActive ?? true) }
+        // Re-publish child changes so views observing only the model update too.
         connection.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
+        updater.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }.store(in: &bag)
         timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             Task { @MainActor in await self?.refresh() }
+        }
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            updater.startScheduledChecks()
         }
         Task { await refresh() }
     }
@@ -89,37 +94,6 @@ final class AppModel: ObservableObject {
             lastError = "Launch at login: \(error.localizedDescription)"
         }
         launchAtLogin = SMAppService.mainApp.status == .enabled
-    }
-
-    /// Checks GitHub for a newer release (falling back to prereleases if no stable release exists yet).
-    /// Updates are installed by downloading the new DMG; silent self-update needs a Sparkle signing key and notarisation.
-    func checkForUpdates() async {
-        struct Rel: Decodable { var tag_name: String; var html_url: String; var draft: Bool? }
-        guard let latestURL = URL(string: "https://api.github.com/repos/palermostest25/DriveRelay/releases/latest"),
-              let listURL = URL(string: "https://api.github.com/repos/palermostest25/DriveRelay/releases?per_page=10") else { return }
-        do {
-            var rel: Rel?
-            let (data, resp) = try await URLSession.shared.data(from: latestURL)
-            if (resp as? HTTPURLResponse)?.statusCode == 200 {
-                rel = try JSONDecoder().decode(Rel.self, from: data)
-            } else {
-                let (listData, listResp) = try await URLSession.shared.data(from: listURL)
-                if (listResp as? HTTPURLResponse)?.statusCode == 200 {
-                    let all = try JSONDecoder().decode([Rel].self, from: listData)
-                    rel = all.first { $0.draft != true }
-                }
-            }
-            guard let rel else { updateMessage = "No releases published yet."; return }
-            let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
-            if Version.isNewer(rel.tag_name, than: current) {
-                updateMessage = "Version \(rel.tag_name) is available."
-                if let u = URL(string: rel.html_url) { NSWorkspace.shared.open(u) }
-            } else {
-                updateMessage = "You're up to date (\(current))."
-            }
-        } catch {
-            updateMessage = "Couldn't check for updates: \(error.localizedDescription)"
-        }
     }
 }
 

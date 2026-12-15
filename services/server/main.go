@@ -37,6 +37,7 @@ func main() {
 	flag.DurationVar(&cfg.LeaseTTL, "lease-ttl", 45*time.Second, "write-lease lifetime without a heartbeat")
 	flag.Parse()
 	cfg.AdminPass = os.Getenv("DRIVERELAY_ADMIN_PASSWORD")
+	cfg.UpdateURL = os.Getenv("DRIVERELAY_UPDATE_URL")
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	if err := run(cfg, log); err != nil {

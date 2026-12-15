@@ -125,6 +125,25 @@ async function overviewView(main) {
       tile('Needs recovery', s.fenced_leases, s.fenced_leases ? 'fenced drives' : 'all clear'),
       tile('Server disk free', fmtBytes(s.storage.free_bytes), `${fmtBytes(s.storage.allocated_bytes)} used by drives`)));
     if (s.fenced_leases) main.append(h('div', { class: 'warnbox' }, `${s.fenced_leases} drive(s) are fenced after an interrupted session. Open the drive, then Recover and Check it before reconnecting.`));
+    const updBody = h('div', { class: 'mute small' }, `Running ${s.version}. Click Check for updates to query GitHub Releases.`);
+    const renderUpd = (u) => {
+      updBody.replaceChildren();
+      if (u.error) { updBody.append(h('div', { class: 'warnbox' }, u.error)); return; }
+      if (u.update_available) {
+        updBody.append(
+          h('div', {}, `Update available: `, h('b', {}, u.latest_version), ` (running ${u.current_version}).`),
+          h('div', { class: 'small mute', style: 'margin-top:6px' }, 'Server upgrade: ', h('span', { class: 'mono' }, u.docker_command)),
+          h('div', { class: 'actions', style: 'margin-top:8px' },
+            u.release_url && h('a', { class: 'btn', href: u.release_url, target: '_blank', rel: 'noreferrer' }, 'Release notes'),
+            u.mac_dmg_url && h('a', { class: 'btn p', href: u.mac_dmg_url, target: '_blank', rel: 'noreferrer' }, 'Download Mac DMG')));
+      } else {
+        updBody.append(h('div', {}, `Up to date (${u.current_version}${u.latest_version ? `, latest ${u.latest_version}` : ''}).`),
+          u.mac_dmg_url && h('div', { class: 'actions', style: 'margin-top:8px' }, h('a', { class: 'btn', href: u.mac_dmg_url, target: '_blank', rel: 'noreferrer' }, 'Download Mac DMG')));
+      }
+    };
+    const checkBtn = h('button', { class: 'btn', onclick: guard(async () => { renderUpd(await api('GET', '/api/v1/system/updates?refresh=1')); }) }, 'Check for updates');
+    main.append(h('div', { class: 'panel' }, h('div', { class: 'row' }, h('h2', {}, 'Updates'), checkBtn), updBody));
+    api('GET', '/api/v1/system/updates').then(renderUpd).catch(() => {});
   }
   const need = drives.filter((d) => d.needs_check);
   if (need.length) main.append(h('div', { class: 'warnbox' }, 'Flagged for a filesystem check: ' + need.map((d) => d.name).join(', ')));

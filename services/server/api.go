@@ -74,6 +74,7 @@ func (a *App) Handler() http.Handler {
 	mux.Handle("GET /api/v1/events", auth(a.listEvents))
 	mux.Handle("GET /api/v1/events/stream", auth(a.streamEvents))
 	mux.Handle("GET /api/v1/system", admin(a.system))
+	mux.Handle("GET /api/v1/system/updates", admin(a.systemUpdates))
 	mux.Handle("GET /metrics", admin(a.metrics))
 
 	sub, _ := fs.Sub(webFS, "web")

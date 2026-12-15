@@ -32,7 +32,7 @@ Last updated: 2026-12-15. This file separates what has been **verified by runnin
 
 ## Known limitations of what exists
 
-- **No silent auto-update.** The app checks GitHub for a newer release and opens the page; Sparkle-style updates need a signing key and a notarised build.
+- **Self-updater on macOS.** The app checks GitHub Releases automatically every 6 hours (with optional automatic installation when idle — never while a virtual drive is connected), downloads the release DMG and `.dmg.sha256`, verifies the SHA-256 digest, verifies the staged bundle's signature, bundle ID, team ID (when Developer ID signed), and nested `usbip.app` signature + USB entitlement, then atomically replaces `DriveRelay.app` and relaunches. First launch of an ad-hoc signed update may still trigger Gatekeeper until Developer ID notarisation secrets are configured.
 - **USB component distribution.** The DMG now embeds the original signed `usbip.app` unchanged and uses it automatically. Upstream still publishes no redistribution licence; permission for public distribution remains unresolved. See `THIRD_PARTY.md`.
 - **Unnotarised builds** trigger Gatekeeper until a Developer ID certificate and notarisation credentials are added as repository secrets (`MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`, `MACOS_SIGN_IDENTITY`, `NOTARY_APPLE_ID`, `NOTARY_TEAM_ID`, `NOTARY_PASSWORD`).
 
@@ -48,7 +48,7 @@ Last updated: 2026-12-15. This file separates what has been **verified by runnin
 
 ## Not started
 
-- Apple signing/notarisation, Sparkle auto-update, DiskArbitration-based (rather than `diskutil`) eject, an app icon.
+- Apple signing/notarisation, DiskArbitration-based (rather than `diskutil`) eject, an app icon.
 - Storage providers and cloud sync (local-only today): rclone integration, S3/MinIO, SMB, NFS, WebDAV, SFTP, Google Drive, OneDrive, Dropbox; sync queue, retries, bandwidth limits, changed-block tracking, remote/incremental backups, retention policies, scheduled snapshots.
 - OIDC / Google sign-in, webhooks.
 - Physical USB replication and import from physical devices, disk image import, resize, exFAT.

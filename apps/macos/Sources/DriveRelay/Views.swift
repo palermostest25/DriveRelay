@@ -125,6 +125,7 @@ struct MenuView: View {
                 }
             }
             ConnectionBanner(connection: model.connection)
+            UpdateBanner(updater: model.updater, driveActive: model.connection.state.isActive)
             Divider()
             HStack {
                 Button("Open DriveRelay") { open(.drives) }
@@ -247,16 +248,103 @@ struct SettingsTab: View {
                     }
                 }
             }
+            Section("Updates") {
+                Toggle("Check for updates automatically", isOn: Binding(get: { model.updater.autoCheck }, set: { model.updater.autoCheck = $0 }))
+                Toggle("Install updates automatically when idle", isOn: Binding(get: { model.updater.autoInstall }, set: { model.updater.autoInstall = $0 }))
+                    .disabled(!model.updater.autoCheck)
+                Toggle("Include prerelease versions", isOn: Binding(get: { model.updater.includePrereleases }, set: { model.updater.includePrereleases = $0 }))
+                UpdateControlsView(updater: model.updater, driveActive: model.connection.state.isActive)
+                LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")
+            }
             Section("General") {
                 Toggle("Launch at login", isOn: Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
-                HStack {
-                    Button("Check for updates") { Task { await model.checkForUpdates() } }
-                    if let m = model.updateMessage { Text(m).font(.caption).foregroundStyle(.secondary) }
-                }
-                LabeledContent("Version", value: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev")
                 LabeledContent("This Mac's client id", value: ClientID.value)
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+struct UpdateBanner: View {
+    @ObservedObject var updater: Updater
+    let driveActive: Bool
+
+    var body: some View {
+        switch updater.state {
+        case .available(let rel):
+            HStack(spacing: 8) {
+                Label("Update \(rel.tag) available", systemImage: "arrow.down.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.blue)
+                Spacer()
+                Button("Install") { Task { await updater.downloadAndInstall(rel) } }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(driveActive)
+                    .help(driveActive ? "Eject the connected drive before installing an update" : "Download, verify and relaunch DriveRelay \(rel.tag)")
+            }
+            .padding(8)
+            .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+        case .downloading(let rel, let p):
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Downloading \(rel.tag)… \(Int(p * 100))%").font(.caption)
+                ProgressView(value: p)
+            }
+        case .verifying(let rel):
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Verifying \(rel.tag) signature & checksum…").font(.caption)
+            }
+        case .installing(let rel):
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Installing \(rel.tag) and relaunching…").font(.caption)
+            }
+        default:
+            EmptyView()
+        }
+    }
+}
+
+struct UpdateControlsView: View {
+    @ObservedObject var updater: Updater
+    let driveActive: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            switch updater.state {
+            case .idle:
+                Button("Check for updates") { Task { await updater.check(background: false) } }
+            case .checking:
+                HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Checking for updates…").font(.caption) }
+            case .upToDate(let current):
+                HStack {
+                    Text("You're up to date (\(current)).").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Check again") { Task { await updater.check(background: false) } }.controlSize(.small)
+                }
+            case .available(let rel):
+                Text("Version \(rel.tag) is available (\(formatBytes(rel.dmgSize))).").font(.callout.weight(.medium))
+                if driveActive {
+                    Text("Eject your connected virtual drive before installing.").font(.caption).foregroundStyle(.orange)
+                }
+                HStack {
+                    Button("Download & Install") { Task { await updater.downloadAndInstall(rel) } }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(driveActive)
+                    Button("Release notes") { NSWorkspace.shared.open(rel.htmlURL) }
+                }
+            case .downloading(let rel, let p):
+                Text("Downloading \(rel.tag)… \(Int(p * 100))%").font(.caption)
+                ProgressView(value: p)
+            case .verifying(let rel):
+                HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Verifying SHA-256 and signature for \(rel.tag)…").font(.caption) }
+            case .installing(let rel):
+                HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Installing \(rel.tag) and relaunching…").font(.caption) }
+            case .failed(let msg):
+                Text(msg).font(.caption).foregroundStyle(.red)
+                Button("Try again") { Task { await updater.check(background: false) } }.controlSize(.small)
+            }
+        }
     }
 }

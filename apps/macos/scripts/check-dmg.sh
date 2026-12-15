@@ -28,3 +28,4 @@ DRIVERELAY_TEST_APP="$APP" swift test
 cd "$ROOT"
 go build -o "$WORK/server" ./services/server
 python3 apps/macos/scripts/smoke-bundled-usbip.py "$APP" "$WORK/server"
+python3 apps/macos/scripts/smoke-updater.py "$DMG"

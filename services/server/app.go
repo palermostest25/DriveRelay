@@ -31,6 +31,7 @@ type Config struct {
 	TLSKey     string
 	AdminPass  string
 	Version    string
+	UpdateURL  string
 }
 
 type App struct {
@@ -48,6 +49,10 @@ type App struct {
 
 	usageMu sync.Mutex
 	usage   map[string]*usageEntry
+
+	updateMu    sync.Mutex
+	updateCache *UpdateInfo
+	updateAt    time.Time
 }
 
 type usageEntry struct {

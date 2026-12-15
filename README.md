@@ -33,7 +33,7 @@ Create and manage drives in the web console, or from the CLI:
 - Exclusive write lease with fencing epochs; expired or crashed sessions are fenced, never silently handed over.
 - Authenticated TLS 1.3 data plane with certificate pinning (raw USB/IP is never exposed).
 - Sparse FAT32/MBR drives; snapshots, restore, clone, format, archive, image download, structural check.
-- Mac menu-bar app: Keychain credentials, safe eject (diskutil, never forced), emergency disconnect, notifications, launch at login, update check.
+- Mac menu-bar app: Keychain credentials, safe eject (IOKit + diskutil, never forced), emergency disconnect, notifications, launch at login, and built-in self-updater (GitHub Releases + SHA-256 + signature verification + atomic replace & relaunch).
 
 ## Layout
 
