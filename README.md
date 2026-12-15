@@ -8,10 +8,10 @@ A self-hosted server that presents storage to a Mac as a **real USB mass-storage
 
 Two things: a server (Docker Compose) and a Mac app (DMG).
 
-**1. Server**
+**1. Server** (one standalone `compose.yaml`, no `.env` file):
 
-    cp .env.example .env          # set DRIVERELAY_ADMIN_PASSWORD
-    docker compose up -d          # add --build to build from this checkout instead of pulling
+    # edit DRIVERELAY_ADMIN_PASSWORD in compose.yaml, then:
+    docker compose up -d
     # web console: http://<host>:8080   (sign in as "admin")
 
 One container, no privileged mode, no kernel modules. Data lives in the `driverelay-data` volume (or bind-mount a TrueNAS dataset, see `compose.yaml`). Put port 8080 behind your HTTPS reverse proxy; publish 3242 (TLS 1.3 USB data plane) directly or over WireGuard/Tailscale, never through an HTTP proxy. Prefer a VM without Docker? `deployment/install-debian.sh`.

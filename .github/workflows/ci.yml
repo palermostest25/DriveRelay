@@ -26,14 +26,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build and start the real compose stack
+      - name: Build image and start the standalone compose.yaml stack
         run: |
-          printf 'DRIVERELAY_ADMIN_PASSWORD=ci-password-123\n' > .env
-          docker compose up -d --build
+          docker build -f deployment/docker/Dockerfile -t ghcr.io/palermostest25/driverelay:latest .
+          docker compose up -d --pull never
       - name: Smoke test (health, login, create drive, TLS data plane, persistence across restart)
         run: |
           wait_health() { for i in $(seq 1 40); do curl -fs localhost:8080/healthz >/dev/null && return 0; sleep 1; done; docker compose logs; return 1; }
-          login() { curl -fs -X POST localhost:8080/api/v1/auth/login -d '{"username":"admin","password":"ci-password-123"}' | jq -r .token; }
+          login() { curl -fs -X POST localhost:8080/api/v1/auth/login -d '{"username":"admin","password":"change-me-please"}' | jq -r .token; }
           wait_health
           TOKEN=$(login)
           test -n "$TOKEN" && test "$TOKEN" != null
