@@ -5,16 +5,19 @@ DMG="${1:?usage: check-dmg.sh path/to/DriveRelay.dmg}"
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 WORK=$(mktemp -d)
 MOUNT="$WORK/mount"
+MOUNTED=false
 cleanup() {
-  if mount | grep -Fq " on $MOUNT "; then hdiutil detach "$MOUNT" >/dev/null; fi
+  if $MOUNTED; then hdiutil detach "$MOUNT" >/dev/null || return; fi
   rm -rf "$WORK"
 }
 trap cleanup EXIT
 mkdir -p "$MOUNT" "$WORK/Applications With Spaces"
 hdiutil attach "$DMG" -readonly -nobrowse -mountpoint "$MOUNT"
+MOUNTED=true
 APP="$WORK/Applications With Spaces/DriveRelay.app"
 ditto --rsrc --extattr "$MOUNT/DriveRelay.app" "$APP"
 hdiutil detach "$MOUNT"
+MOUNTED=false
 codesign --verify --deep --strict "$APP"
 USBIP="$APP/Contents/Helpers/usbip.app"
 (cd "$USBIP" && shasum -a 256 -c "$APP/Contents/Resources/usbip-files.sha256")
