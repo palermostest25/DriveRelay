@@ -38,6 +38,15 @@ func configPath() string {
 }
 
 func loadConfig() (*config, error) {
+	// Environment takes precedence (used by the macOS app, which keeps the token in the Keychain).
+	if srv, tok := os.Getenv("DRIVERELAY_SERVER"), os.Getenv("DRIVERELAY_TOKEN"); srv != "" && tok != "" {
+		id := os.Getenv("DRIVERELAY_CLIENT_ID")
+		if id == "" {
+			host, _ := os.Hostname()
+			id = host
+		}
+		return &config{Server: strings.TrimRight(srv, "/"), Token: tok, ClientID: id}, nil
+	}
 	b, err := os.ReadFile(configPath())
 	if err != nil {
 		return nil, errors.New("not signed in: run `driverelay login`")
@@ -220,48 +229,86 @@ func defaultUSBIPCmd(port int, busid string) []string {
 	}
 }
 
+// events writes human-readable lines, or one JSON object per line with -json (used by the macOS app).
+type events struct{ json bool }
+
+func (e events) emit(name, human string, kv map[string]any) {
+	if e.json {
+		m := map[string]any{"event": name, "ts": time.Now().Unix()}
+		for k, v := range kv {
+			m[k] = v
+		}
+		b, _ := json.Marshal(m)
+		fmt.Println(string(b))
+		return
+	}
+	if human != "" {
+		if name == "error" || name == "warning" {
+			fmt.Fprintln(os.Stderr, human)
+		} else {
+			fmt.Println(human)
+		}
+	}
+}
+
 func cmdConnect(ctx context.Context, c *client.Client, cfg *config, args []string) {
 	fs := flag.NewFlagSet("connect", flag.ExitOnError)
 	usbipCmd := fs.String("usbip-cmd", "", "override the local USB/IP client command; {port} and {busid} are substituted")
 	noAttach := fs.Bool("no-attach", false, "only open the authenticated tunnel; print the port and wait (run your USB/IP client yourself)")
+	jsonOut := fs.Bool("json", false, "emit one JSON event per line (for GUI front-ends)")
 	fs.Parse(reorder(args))
+	ev := events{json: *jsonOut}
 	if fs.NArg() != 1 {
-		die("usage: driverelay connect <drive> [-usbip-cmd CMD] [-no-attach]")
+		die("usage: driverelay connect <drive> [-usbip-cmd CMD] [-no-attach] [-json]")
 	}
-	d, err := c.FindDrive(ctx, fs.Arg(0))
+	if code := runConnect(ctx, c, cfg, ev, fs.Arg(0), *usbipCmd, *noAttach); code != 0 {
+		os.Exit(code)
+	}
+}
+
+// runConnect returns a process exit code. It never calls os.Exit itself, so the deferred lease
+// release always runs once the lease has been taken.
+func runConnect(ctx context.Context, c *client.Client, cfg *config, ev events, driveRef, usbipCmd string, noAttach bool) int {
+	d, err := c.FindDrive(ctx, driveRef)
 	if err != nil {
-		die("%v", err)
+		ev.emit("error", "error: "+err.Error(), map[string]any{"error": err.Error(), "stage": "find"})
+		return 1
 	}
 	att, err := c.Attach(ctx, d.ID, cfg.ClientID)
 	if err != nil {
-		die("%v", err)
+		ev.emit("error", "error: "+err.Error(), map[string]any{"error": err.Error(), "stage": "attach"})
+		return 1
 	}
 	if att.Session.Resumed {
-		fmt.Fprintln(os.Stderr, "warning: this computer still held the lease from an earlier session; the drive is flagged for a check")
+		ev.emit("warning", "warning: this computer still held the lease from an earlier session; the drive is flagged for a check", map[string]any{"resumed": true})
 	}
-	// From here on, always release the lease on exit.
+	// From here on, always release the lease on exit. clean=false only when the USB side may
+	// not have detached properly or the lease was lost.
 	clean := true
 	defer func() {
 		rctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		if err := c.Release(rctx, att.Session.ID, clean); err != nil {
-			fmt.Fprintf(os.Stderr, "release failed: %v\n", err)
+			ev.emit("error", "release failed: "+err.Error(), map[string]any{"error": err.Error(), "stage": "release"})
 			return
 		}
 		if clean {
-			fmt.Println("released; the drive is free and its data is flushed on the server")
+			ev.emit("released", "released; the drive is free and its data is flushed on the server", map[string]any{"clean": true})
 		} else {
-			fmt.Println("emergency disconnect: drive is fenced; an administrator must Recover and Check it")
+			ev.emit("released", "emergency disconnect: drive is fenced; an administrator must Recover and Check it", map[string]any{"clean": false})
 		}
 	}()
 
 	br, err := client.NewBridge(att)
 	if err != nil {
-		die("%v", err)
+		ev.emit("error", "error: "+err.Error(), map[string]any{"error": err.Error(), "stage": "bridge"})
+		return 1
 	}
 	bctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go br.Run(bctx, func(err error) { fmt.Fprintf(os.Stderr, "tunnel: %v\n", err) })
+	go br.Run(bctx, func(err error) {
+		ev.emit("tunnel_error", "tunnel: "+err.Error(), map[string]any{"error": err.Error()})
+	})
 
 	// Lease heartbeat. If the lease is lost the session is dead and must not look healthy.
 	lost := make(chan error, 1)
@@ -284,53 +331,79 @@ func cmdConnect(ctx context.Context, c *client.Client, cfg *config, args []strin
 				var ae *client.APIError
 				switch {
 				case err == nil:
+					if fails > 0 {
+						ev.emit("heartbeat_recovered", "server reachable again", nil)
+					}
 					fails = 0
 				case errors.As(err, &ae) && ae.Status == 409:
 					lost <- fmt.Errorf("lease lost: %v", err)
 					return
 				default:
-					if fails++; fails >= 3 {
-						fmt.Fprintf(os.Stderr, "warning: server unreachable (%d heartbeats missed): %v\n", fails, err)
-					}
+					fails++
+					ev.emit("heartbeat_failed", fmt.Sprintf("warning: server unreachable (%d heartbeats missed): %v", fails, err),
+						map[string]any{"count": fails, "error": err.Error()})
 				}
 			}
 		}
 	}()
 
 	port := br.Port()
-	fmt.Printf("connected to %q (epoch %d); authenticated tunnel on 127.0.0.1:%d\n", d.Name, att.Session.Epoch, port)
+	ev.emit("attached", fmt.Sprintf("connected to %q (epoch %d); authenticated tunnel on 127.0.0.1:%d", d.Name, att.Session.Epoch, port),
+		map[string]any{"drive": d.Name, "drive_id": d.ID, "serial": d.USBSerial, "epoch": att.Session.Epoch, "port": port, "resumed": att.Session.Resumed})
+
 	// macOS usbip-macos stays running for the life of the attachment (exit == detached);
 	// Linux `usbip attach` exits after handing the connection to the kernel.
-	persistentClient := runtime.GOOS == "darwin" || *usbipCmd != ""
+	persistentClient := runtime.GOOS == "darwin" || usbipCmd != ""
 	var child *exec.Cmd
 	childDone := make(chan error, 1)
-	if !*noAttach {
+	if !noAttach {
 		argv := defaultUSBIPCmd(port, att.Tunnel.BusID)
-		if *usbipCmd != "" {
-			s := strings.NewReplacer("{port}", fmt.Sprint(port), "{busid}", att.Tunnel.BusID).Replace(*usbipCmd)
+		if usbipCmd != "" {
+			s := strings.NewReplacer("{port}", fmt.Sprint(port), "{busid}", att.Tunnel.BusID).Replace(usbipCmd)
 			argv = strings.Fields(s)
 		}
 		child = exec.Command(argv[0], argv[1:]...)
-		child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		if ev.json {
+			child.Stdout, child.Stderr = os.Stderr, os.Stderr // keep stdout a clean event stream
+		} else {
+			child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		}
 		if err := child.Start(); err != nil {
-			clean = true
-			die("cannot start USB/IP client %q: %v", argv[0], err)
+			// The USB side never started, so nothing can have been written: release cleanly.
+			ev.emit("error", fmt.Sprintf("error: cannot start USB/IP client %q: %v", argv[0], err),
+				map[string]any{"error": err.Error(), "stage": "usbip_start", "command": argv[0]})
+			return 1
 		}
 		go func() { childDone <- child.Wait() }()
-		fmt.Println("USB device attached. Eject the volume in Finder/Files first, then press Ctrl-C to disconnect.")
+		ev.emit("device_started", "USB device attached. Eject the volume in Finder/Files first, then press Ctrl-C to disconnect.", nil)
 	} else {
-		fmt.Printf("run your USB/IP client against 127.0.0.1:%d busid %s; Ctrl-C to disconnect\n", port, att.Tunnel.BusID)
+		ev.emit("tunnel_ready", fmt.Sprintf("run your USB/IP client against 127.0.0.1:%d busid %s; Ctrl-C to disconnect", port, att.Tunnel.BusID),
+			map[string]any{"port": port, "busid": att.Tunnel.BusID})
 	}
 
+	// SIGUSR1 = emergency disconnect requested by the GUI: skip the graceful path and fence the drive.
+	emergency := make(chan os.Signal, 1)
+	signal.Notify(emergency, syscall.SIGUSR1)
+	defer signal.Stop(emergency)
+
+	exit := 0
 	select {
 	case <-ctx.Done():
+	case <-emergency:
+		clean = false
+		exit = 1
+		ev.emit("emergency", "emergency disconnect requested: the drive will be fenced and must be recovered by an administrator", nil)
 	case err := <-lost:
 		clean = false
-		fmt.Fprintln(os.Stderr, "error:", err)
+		exit = 1
+		ev.emit("lease_lost", "error: "+err.Error(), map[string]any{"error": err.Error()})
 	case err := <-childDone:
 		child = nil
 		if err != nil || persistentClient {
-			fmt.Fprintf(os.Stderr, "USB/IP client exited (%v)\n", err)
+			// The device went away underneath us (server dropped the connection, or the client crashed).
+			clean = false
+			exit = 1
+			ev.emit("usbip_exited", fmt.Sprintf("USB/IP client exited (%v)", err), map[string]any{"error": fmt.Sprint(err)})
 		} else {
 			// Linux `usbip attach` hands the socket to the kernel (vhci-hcd) and exits successfully.
 			// The attachment lives on in the kernel until the bridge connection closes.
@@ -338,7 +411,8 @@ func cmdConnect(ctx context.Context, c *client.Client, cfg *config, args []strin
 			case <-ctx.Done():
 			case err := <-lost:
 				clean = false
-				fmt.Fprintln(os.Stderr, "error:", err)
+				exit = 1
+				ev.emit("lease_lost", "error: "+err.Error(), map[string]any{"error": err.Error()})
 			}
 		}
 	}
@@ -349,10 +423,12 @@ func cmdConnect(ctx context.Context, c *client.Client, cfg *config, args []strin
 		case <-time.After(10 * time.Second):
 			_ = child.Process.Kill()
 			clean = false // could not detach cleanly
+			exit = 1
 		}
 	}
 	cancel() // close the tunnel
 	time.Sleep(300 * time.Millisecond)
+	return exit
 }
 
 // reorder lets flags appear after the positional drive argument.

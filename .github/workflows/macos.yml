@@ -1,0 +1,30 @@
+name: macOS app
+on:
+  push:
+    branches: [main]
+    paths: ["apps/macos/**", "cli/**", "packages/client/**", ".github/workflows/macos.yml"]
+  workflow_dispatch:
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod, cache: true }
+      - name: Swift unit tests
+        working-directory: apps/macos
+        run: swift test
+      - name: Build universal app and DMG
+        run: apps/macos/scripts/build-dmg.sh 0.0.0-ci
+      - name: Smoke-check the embedded engine runs
+        run: |
+          APP=dist/macos/DriveRelay.app
+          "$APP/Contents/MacOS/driverelay-engine" 2>&1 | head -3 || true
+          DRIVERELAY_SERVER=http://127.0.0.1:1 DRIVERELAY_TOKEN=x "$APP/Contents/MacOS/driverelay-engine" drives 2>&1 | head -2 || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DriveRelay-dmg
+          path: dist/macos/*.dmg

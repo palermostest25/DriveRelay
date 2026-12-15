@@ -91,6 +91,7 @@ type Drive struct {
 	CapacityBytes int64  `json:"capacity_bytes"`
 	UsedBytes     *int64 `json:"used_bytes"`
 	Filesystem    string `json:"filesystem"`
+	USBSerial     string `json:"usb_serial"`
 	Access        string `json:"access"`
 	NeedsCheck    bool   `json:"needs_check"`
 	Lease         struct {

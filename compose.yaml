@@ -1,0 +1,40 @@
+# DriveRelay server: web console, API and the authenticated USB data plane in one container.
+# No privileged mode, no kernel modules, no extra capabilities.
+#
+#   cp .env.example .env      # set DRIVERELAY_ADMIN_PASSWORD
+#   docker compose up -d
+#   open http://<host>:8080
+#
+# `image:` is pulled once a release is published; until then `--build` builds it from this checkout:
+#   docker compose up -d --build
+#
+# Port 8080 (web + API) belongs behind your HTTPS reverse proxy.
+# Port 3242 (USB data plane) is TLS 1.3 with a pinned certificate: publish it directly or over
+# WireGuard/Tailscale. Do NOT put it behind an HTTP reverse proxy or Cloudflare Tunnel.
+services:
+  driverelay:
+    image: ghcr.io/palermostest25/driverelay:latest
+    build:
+      context: .
+      dockerfile: deployment/docker/Dockerfile
+    container_name: driverelay
+    restart: unless-stopped
+    ports:
+      - "${DRIVERELAY_WEB_PORT:-8080}:8080"
+      - "${DRIVERELAY_TUNNEL_PORT:-3242}:3242"
+    environment:
+      # First start only: the initial 'admin' password. If empty, a random one is printed once in the logs.
+      DRIVERELAY_ADMIN_PASSWORD: ${DRIVERELAY_ADMIN_PASSWORD:-}
+      # Host name or IP your Macs should dial for the USB data plane (default: the host they used for the web/API).
+      DRIVERELAY_TUNNEL_HOST: ${DRIVERELAY_TUNNEL_HOST:-}
+    volumes:
+      # Database, drive images, snapshots, TLS identity. Back this up.
+      # For a TrueNAS/ZFS dataset use a bind mount instead and `chown 65532:65532` it, e.g.
+      #   - /mnt/tank/driverelay:/data
+      - driverelay-data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  driverelay-data:
