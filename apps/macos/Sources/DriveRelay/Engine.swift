@@ -5,7 +5,7 @@ import UserNotifications
 enum ConnState: Equatable {
     case idle
     case connecting(String)
-    case connected(drive: String, serial: String, port: Int)
+    case connected(drive: String, serial: String, port: Int, readOnly: Bool)
     case ejecting(String)
     case failed(String)
 
@@ -14,6 +14,16 @@ enum ConnState: Equatable {
         case .idle, .failed: return false
         default: return true
         }
+    }
+
+    var connectedSerial: String? {
+        if case .connected(_, let serial, _, _) = self { return serial }
+        return nil
+    }
+
+    var connectedDriveName: String? {
+        if case .connected(let name, _, _, _) = self { return name }
+        return nil
     }
 }
 
@@ -26,7 +36,7 @@ struct ActivityLine: Identifiable {
 
 /// Runs the embedded `driverelay-engine` (the Go client: pinned-TLS bridge, lease heartbeat,
 /// release) and drives the unmodified upstream usbip client through it. This type adds the
-/// macOS-specific parts: Keychain credentials, safe eject via diskutil, notifications.
+/// macOS-specific parts: Keychain credentials, native DiskArbitration safe eject, notifications.
 @MainActor
 final class ConnectionManager: ObservableObject {
     @Published private(set) var state: ConnState = .idle
@@ -39,6 +49,7 @@ final class ConnectionManager: ObservableObject {
     private var releasedCleanly: Bool?
     private var currentDrive = ""
     private var currentSerial = ""
+    private var currentReadOnly = false
 
     var symbolName: String {
         switch state {
@@ -57,7 +68,7 @@ final class ConnectionManager: ObservableObject {
 
     // MARK: connect
 
-    func connect(drive: Drive, server: URL, token: String) {
+    func connect(drive: Drive, server: URL, token: String, readOnly: Bool = false) {
         guard !state.isActive else { return }
         let componentStatus = UsbipComponent.status()
         guard componentStatus.isUsable else {
@@ -70,16 +81,20 @@ final class ConnectionManager: ObservableObject {
         }
         currentDrive = drive.name
         currentSerial = drive.usbSerial
+        currentReadOnly = readOnly
         lastError = nil
         releasedCleanly = nil
         ejectMessage = nil
         stdoutBuffer = Data()
         state = .connecting(drive.name)
-        log("Connecting to \(drive.name)…")
+        log("Connecting to \(drive.name)\(readOnly ? " (read-only)" : "")…")
 
         let p = Process()
         p.executableURL = engine
-        p.arguments = ["connect", "-json", drive.id]
+        var args = ["connect", "-json"]
+        if readOnly { args.append("-readonly") }
+        args.append(drive.id)
+        p.arguments = args
         var env = ProcessInfo.processInfo.environment
         env["DRIVERELAY_SERVER"] = server.absoluteString
         env["DRIVERELAY_TOKEN"] = token
@@ -129,8 +144,9 @@ final class ConnectionManager: ObservableObject {
         switch event {
         case "attached":
             let port = (o["port"] as? Int) ?? 0
-            log("Lease acquired (epoch \(o["epoch"] ?? "?")). Attaching USB device…")
-            state = .connected(drive: currentDrive, serial: currentSerial, port: port)
+            let ro = (o["mode"] as? String) == "read" || currentReadOnly
+            log("Lease acquired (epoch \(o["epoch"] ?? "?"), \(ro ? "read-only" : "read-write")). Attaching USB device…")
+            state = .connected(drive: currentDrive, serial: currentSerial, port: port, readOnly: ro)
             if o["resumed"] as? Bool == true {
                 log("This Mac still held the previous lease; the drive is flagged for a check.", error: true)
             }
@@ -180,11 +196,11 @@ final class ConnectionManager: ObservableObject {
 
     // MARK: disconnect
 
-    /// Safe eject: unmount + eject through the OS first. If anything still has files open we stop
-    /// and say so; the connection stays up. Only after the OS has let go do we tell the engine to
-    /// detach and release the lease.
+    /// Safe eject: unmount + eject through native DiskArbitration first. If anything still has files
+    /// open we stop and report the blocking app; the connection stays up. Only after the OS lets go
+    /// do we tell the engine to detach and release the lease.
     func safeDisconnect() {
-        guard case let .connected(drive, serial, port) = state else { return }
+        guard case let .connected(drive, serial, port, readOnly) = state else { return }
         state = .ejecting(drive)
         ejectMessage = nil
         log("Ejecting \(drive)…")
@@ -192,19 +208,19 @@ final class ConnectionManager: ObservableObject {
             let result = await Task.detached { Ejector.eject(serial: serial) }.value
             switch result {
             case .ejected:
-                self.log("Volume ejected.")
+                self.log("Volume ejected cleanly.")
                 self.finishDisconnect()
             case .noDisk:
                 self.log("No mounted disk was found for this device.")
                 self.finishDisconnect()
             case .busy(let msg):
                 self.ejectMessage = "Can't eject yet: something is still using the drive.\n\(msg)\nClose the app that has files open (for example rekordbox) and try again."
-                self.log("Eject refused: drive is busy.", error: true)
-                self.state = .connected(drive: drive, serial: serial, port: port)
+                self.log("Eject refused: \(msg)", error: true)
+                self.state = .connected(drive: drive, serial: serial, port: port, readOnly: readOnly)
             case .failed(let msg):
                 self.ejectMessage = "Eject failed: \(msg)"
                 self.log("Eject failed: \(msg)", error: true)
-                self.state = .connected(drive: drive, serial: serial, port: port)
+                self.state = .connected(drive: drive, serial: serial, port: port, readOnly: readOnly)
             }
         }
     }

@@ -37,6 +37,7 @@ func main() {
 	flag.DurationVar(&cfg.LeaseTTL, "lease-ttl", 45*time.Second, "write-lease lifetime without a heartbeat")
 	flag.Parse()
 	cfg.AdminPass = os.Getenv("DRIVERELAY_ADMIN_PASSWORD")
+	cfg.MasterKey = os.Getenv("DRIVERELAY_MASTER_KEY")
 	cfg.UpdateURL = os.Getenv("DRIVERELAY_UPDATE_URL")
 
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
@@ -64,6 +65,7 @@ func run(cfg Config, log *slog.Logger) error {
 	defer stop()
 
 	go app.sweeper(ctx)
+	go app.syncWorker(ctx)
 	errc := make(chan error, 2)
 	go func() { errc <- app.tunnel.Serve(ctx, cfg.TunnelAddr) }()
 	srv := &http.Server{Addr: cfg.APIAddr, Handler: app.Handler(), ReadHeaderTimeout: 10 * time.Second}

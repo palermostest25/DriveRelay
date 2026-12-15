@@ -86,15 +86,17 @@ func (c *Client) Login(ctx context.Context, user, pass string) (string, error) {
 }
 
 type Drive struct {
-	ID            string `json:"id"`
-	Name          string `json:"name"`
-	CapacityBytes int64  `json:"capacity_bytes"`
-	UsedBytes     *int64 `json:"used_bytes"`
-	Filesystem    string `json:"filesystem"`
-	USBSerial     string `json:"usb_serial"`
-	Access        string `json:"access"`
-	NeedsCheck    bool   `json:"needs_check"`
-	Lease         struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	CapacityBytes   int64  `json:"capacity_bytes"`
+	UsedBytes       *int64 `json:"used_bytes"`
+	Filesystem      string `json:"filesystem"`
+	PartitionScheme string `json:"partition_scheme"`
+	WriteThrough    bool   `json:"write_through"`
+	USBSerial       string `json:"usb_serial"`
+	Access          string `json:"access"`
+	NeedsCheck      bool   `json:"needs_check"`
+	Lease           struct {
 		State      string `json:"state"`
 		HolderUser string `json:"holder_user_id"`
 		Client     string `json:"holder_client"`
@@ -133,6 +135,7 @@ type Session struct {
 	ID      string `json:"session_id"`
 	DriveID string `json:"drive_id"`
 	Epoch   int64  `json:"epoch"`
+	Mode    string `json:"mode"`
 	Token   string `json:"session_token"`
 	Resumed bool   `json:"resumed"`
 }
@@ -143,8 +146,15 @@ type Attachment struct {
 }
 
 func (c *Client) Attach(ctx context.Context, driveID, clientID string) (*Attachment, error) {
+	return c.AttachWithMode(ctx, driveID, clientID, "write")
+}
+
+func (c *Client) AttachWithMode(ctx context.Context, driveID, clientID, mode string) (*Attachment, error) {
+	if mode == "" {
+		mode = "write"
+	}
 	var a Attachment
-	return &a, c.Do(ctx, "POST", "/api/v1/drives/"+driveID+"/attach", map[string]string{"client_id": clientID}, &a)
+	return &a, c.Do(ctx, "POST", "/api/v1/drives/"+driveID+"/attach", map[string]string{"client_id": clientID, "mode": mode}, &a)
 }
 
 func (c *Client) Heartbeat(ctx context.Context, sessionID string) error {

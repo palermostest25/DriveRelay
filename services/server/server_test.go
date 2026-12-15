@@ -52,6 +52,7 @@ func newEnv(t *testing.T, ttl time.Duration) *env {
 	app.cfg.TunnelHost = "127.0.0.1"
 	go app.tunnel.serve(ctx, tls.NewListener(ln, app.tunnel.cfg))
 	go app.sweeper(ctx)
+	go app.syncWorker(ctx)
 	e := &env{t: t, app: app, api: httptest.NewServer(app.Handler()), tunnel: ln.Addr().String()}
 	t.Cleanup(func() { cancel(); e.api.Close(); app.db.Close() })
 	code, body := e.do("", "POST", "/api/v1/auth/login", map[string]any{"username": "admin", "password": "adminpass-1234"})

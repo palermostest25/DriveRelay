@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""macOS CI: real USB attach, write, OS eject, release, reconnect and verify using the shipped engine."""
+"""macOS CI: real USB attach, write, native DiskArbitration eject, release, reconnect & verify
+for BOTH FAT32+MBR AND exFAT+GPT AND Read-Only (-readonly) using the shipped DriveRelay.app."""
 import json
 import os
 from pathlib import Path
@@ -26,10 +27,24 @@ def diskutil(*args):
     return plistlib.loads(subprocess.check_output(["/usr/sbin/diskutil", *args]))
 
 
+def find_partition_by_volume(vol_name):
+    listing = diskutil("list", "-plist")
+    for whole in listing["AllDisksAndPartitions"]:
+        for partition in whole.get("Partitions", []):
+            if partition.get("VolumeName") == vol_name:
+                info = diskutil("info", "-plist", partition["DeviceIdentifier"])
+                if info.get("MountPoint"):
+                    return whole["DeviceIdentifier"], partition["DeviceIdentifier"], Path(info["MountPoint"]), info
+    return None
+
+
 def main():
     app, server_binary = map(Path, sys.argv[1:])
     engine = app / "Contents/MacOS/driverelay-engine"
     usbip = app / "Contents/Helpers/usbip.app/Contents/MacOS/usbip-macos"
+    # Verify native AppIcon.icns is packaged in the shipped app bundle.
+    assert (app / "Contents/Resources/AppIcon.icns").is_file(), "AppIcon.icns missing from DriveRelay.app"
+
     with tempfile.TemporaryDirectory(prefix="driverelay-usb-smoke-") as work:
         token = None
         base = "http://127.0.0.1:18080"
@@ -56,93 +71,159 @@ def main():
                    DRIVERELAY_TUNNEL_HOST="127.0.0.1")
         with open(Path(work) / "server.log", "w+") as server_log:
             server = subprocess.Popen([str(server_binary)], env=env, stdout=server_log, stderr=subprocess.STDOUT)
-            connection = None
-            disk = None
             try:
                 eventually(healthy, "server health")
                 token = api("/api/v1/auth/login", {"username": "admin", "password": env["DRIVERELAY_ADMIN_PASSWORD"]})["token"]
-                drive = api("/api/v1/drives", {"name": "bundled-smoke", "capacity_bytes": 268435456, "label": "DRSMOKE"})["drive"]
                 client_env = dict(os.environ, DRIVERELAY_SERVER=base, DRIVERELAY_TOKEN=token,
                                   DRIVERELAY_CLIENT_ID="bundled-ci", DRIVERELAY_USBIP_BINARY=str(usbip))
 
-                def find_partition():
-                    listing = diskutil("list", "-plist")
-                    for whole in listing["AllDisksAndPartitions"]:
-                        for partition in whole.get("Partitions", []):
-                            if partition.get("VolumeName") == "DRSMOKE":
-                                info = diskutil("info", "-plist", partition["DeviceIdentifier"])
-                                if info.get("MountPoint"):
-                                    return whole["DeviceIdentifier"], Path(info["MountPoint"])
-                    return None
-
-                for cycle in range(2):
-                    with open(Path(work) / f"engine-{cycle}.log", "w+") as engine_log:
-                        connection = subprocess.Popen([str(engine), "connect", "-json", drive["id"]], env=client_env,
-                                                      stdout=engine_log, stderr=subprocess.STDOUT)
+                def run_cycle(drive, vol_name, log_name, action_fn, readonly=False):
+                    disk = None
+                    cmd = [str(engine), "connect", "-json"]
+                    if readonly:
+                        cmd.append("-readonly")
+                    cmd.append(drive["id"])
+                    with open(Path(work) / f"{log_name}.log", "w+") as engine_log:
+                        connection = subprocess.Popen(cmd, env=client_env, stdout=engine_log, stderr=subprocess.STDOUT)
                         try:
-                            disk, mountpoint = eventually(find_partition, "bundled USB device enumeration and mount")
-                            info = diskutil("info", "-plist", disk)
-                            assert info["BusProtocol"] == "USB", info
-                            assert info["Internal"] is False, info
-                            assert info.get("RemovableMedia") is True, info
+                            disk, part_dev, mountpoint, part_info = eventually(
+                                lambda: find_partition_by_volume(vol_name),
+                                f"USB enumeration and mount for {vol_name}",
+                            )
+                            whole_info = diskutil("info", "-plist", disk)
+                            assert whole_info["BusProtocol"] == "USB", whole_info
+                            assert whole_info["Internal"] is False, whole_info
+                            assert whole_info.get("RemovableMedia") is True, whole_info
                             usb_tree = subprocess.check_output(["/usr/sbin/ioreg", "-p", "IOUSB", "-l", "-w", "0"], text=True)
                             assert drive["usb_serial"] in usb_tree, "Stable USB serial missing from IORegistry"
-                            marker = mountpoint / "PIONEER/rekordbox/bundled-smoke.txt"
-                            if cycle == 0:
-                                marker.parent.mkdir(parents=True)
-                                with marker.open("w") as output:
-                                    output.write("Bundled USB component persistence check\n")
-                                    output.flush()
-                                    os.fsync(output.fileno())
-                                # Exercise DriveRelay.app's real Swift Ejector on the live USB disk:
-                                # 1) While a process holds an open file on the volume, Ejector must refuse (.busy).
-                                holder = subprocess.Popen(
-                                    ["python3", "-c", "import time; f = open('hold.lock', 'w'); f.write('busy'); f.flush(); time.sleep(60)"],
-                                    cwd=str(mountpoint),
-                                )
-                                try:
-                                    time.sleep(0.5)
-                                    busy_env = dict(os.environ, DRIVERELAY_EJECT_TEST_SERIAL=drive["usb_serial"], DRIVERELAY_EJECT_EXPECT="busy")
-                                    subprocess.run(
-                                        ["swift", "test", "--filter", "testLiveEjectorOnMountedDrive"],
-                                        cwd=str(Path(__file__).resolve().parents[1]),
-                                        env=busy_env,
-                                        check=True,
-                                        timeout=60,
-                                    )
-                                finally:
-                                    holder.terminate()
-                                    holder.wait(timeout=10)
-                                (mountpoint / "hold.lock").unlink(missing_ok=True)
-                                time.sleep(0.5)
-                                # 2) With no open files, DriveRelay.app's Swift Ejector must find & cleanly eject the disk.
-                                eject_env = dict(os.environ, DRIVERELAY_EJECT_TEST_SERIAL=drive["usb_serial"], DRIVERELAY_EJECT_EXPECT="ejected")
-                                subprocess.run(
-                                    ["swift", "test", "--filter", "testLiveEjectorOnMountedDrive"],
-                                    cwd=str(Path(__file__).resolve().parents[1]),
-                                    env=eject_env,
-                                    check=True,
-                                    timeout=60,
-                                )
+
+                            ejected_by_action = action_fn(disk, part_dev, mountpoint, whole_info, part_info)
+                            if ejected_by_action:
                                 disk = None
                             else:
-                                assert marker.read_text() == "Bundled USB component persistence check\n"
                                 subprocess.run(["/usr/sbin/diskutil", "eject", disk], check=True, timeout=30)
                                 disk = None
                             connection.send_signal(signal.SIGINT)
-                            assert connection.wait(timeout=20) == 0, "Engine failed clean release"
+                            assert connection.wait(timeout=20) == 0, f"Engine failed clean release in {log_name}"
                             assert api(f'/api/v1/drives/{drive["id"]}')["lease"]["state"] == "free"
-                            print(f"PASS cycle {cycle + 1}: USB transport, external removable disk, stable serial, safe eject and clean release")
                         finally:
                             if connection.poll() is None:
-                                # Failure cleanup is deliberately unclean unless OS ejection succeeded.
                                 if disk:
                                     subprocess.run(["/usr/sbin/diskutil", "eject", disk], timeout=30, check=False)
                                 connection.send_signal(signal.SIGUSR1 if disk else signal.SIGINT)
                                 connection.wait(timeout=20)
                             engine_log.seek(0)
                             print(engine_log.read())
-                print("PASS: data persists after reconnect through the DMG's bundled signed USB component")
+
+                # --- Suite 1: FAT32 + MBR + native DiskArbitration Ejector (.busy + .ejected) + persistence ---
+                fat_drive = api("/api/v1/drives", {
+                    "name": "bundled-smoke-fat32",
+                    "capacity_bytes": 268435456,
+                    "filesystem": "fat32",
+                    "partition_scheme": "mbr",
+                    "label": "DRSMOKE",
+                })["drive"]
+
+                def fat_cycle_1(disk, part_dev, mountpoint, whole_info, part_info):
+                    marker = mountpoint / "PIONEER/rekordbox/bundled-smoke.txt"
+                    marker.parent.mkdir(parents=True)
+                    with marker.open("w") as output:
+                        output.write("Bundled USB component persistence check\n")
+                        output.flush()
+                        os.fsync(output.fileno())
+                    # Exercise DriveRelay.app's native IOKit + DiskArbitration Swift Ejector:
+                    holder = subprocess.Popen(
+                        ["python3", "-c", "import time; f = open('hold.lock', 'w'); f.write('busy'); f.flush(); time.sleep(60)"],
+                        cwd=str(mountpoint),
+                    )
+                    try:
+                        time.sleep(0.5)
+                        busy_env = dict(os.environ, DRIVERELAY_EJECT_TEST_SERIAL=fat_drive["usb_serial"], DRIVERELAY_EJECT_EXPECT="busy")
+                        subprocess.run(
+                            ["swift", "test", "--filter", "testLiveEjectorOnMountedDrive"],
+                            cwd=str(Path(__file__).resolve().parents[1]),
+                            env=busy_env,
+                            check=True,
+                            timeout=60,
+                        )
+                    finally:
+                        holder.terminate()
+                        holder.wait(timeout=10)
+                    (mountpoint / "hold.lock").unlink(missing_ok=True)
+                    time.sleep(0.5)
+                    eject_env = dict(os.environ, DRIVERELAY_EJECT_TEST_SERIAL=fat_drive["usb_serial"], DRIVERELAY_EJECT_EXPECT="ejected")
+                    subprocess.run(
+                        ["swift", "test", "--filter", "testLiveEjectorOnMountedDrive"],
+                        cwd=str(Path(__file__).resolve().parents[1]),
+                        env=eject_env,
+                        check=True,
+                        timeout=60,
+                    )
+                    return True
+
+                def fat_cycle_2(disk, part_dev, mountpoint, whole_info, part_info):
+                    marker = mountpoint / "PIONEER/rekordbox/bundled-smoke.txt"
+                    assert marker.read_text() == "Bundled USB component persistence check\n"
+                    return False
+
+                run_cycle(fat_drive, "DRSMOKE", "fat32-cycle-1", fat_cycle_1)
+                print("PASS Suite 1a: FAT32+MBR write + native DiskArbitration Ejector (.busy refusal & clean .ejected)")
+                run_cycle(fat_drive, "DRSMOKE", "fat32-cycle-2", fat_cycle_2)
+                print("PASS Suite 1b: FAT32+MBR persistence verified after reconnect")
+
+                # --- Suite 2: exFAT + GPT live macOS enumeration, write, native eject, persistence ---
+                exfat_drive = api("/api/v1/drives", {
+                    "name": "bundled-smoke-exfat-gpt",
+                    "capacity_bytes": 536870912,
+                    "filesystem": "exfat",
+                    "partition_scheme": "gpt",
+                    "label": "EXFATG",
+                    "profile": "generic",
+                })["drive"]
+
+                def exfat_cycle_1(disk, part_dev, mountpoint, whole_info, part_info):
+                    assert whole_info.get("Content") == "GUID_partition_scheme", whole_info
+                    assert part_info.get("FilesystemType") == "exfat", part_info
+                    assert part_info.get("WritableVolume") is True, part_info
+                    marker = mountpoint / "DJ_Sets/exfat-gpt-check.txt"
+                    marker.parent.mkdir(parents=True)
+                    with marker.open("w") as output:
+                        output.write("Native pure-Go GPT + exFAT works on macOS USB stack!\n")
+                        output.flush()
+                        os.fsync(output.fileno())
+                    eject_env = dict(os.environ, DRIVERELAY_EJECT_TEST_SERIAL=exfat_drive["usb_serial"], DRIVERELAY_EJECT_EXPECT="ejected")
+                    subprocess.run(
+                        ["swift", "test", "--filter", "testLiveEjectorOnMountedDrive"],
+                        cwd=str(Path(__file__).resolve().parents[1]),
+                        env=eject_env,
+                        check=True,
+                        timeout=60,
+                    )
+                    return True
+
+                def exfat_cycle_2_readonly(disk, part_dev, mountpoint, whole_info, part_info):
+                    # Attached with -readonly (hardware SCSI WP=1): data must be readable, writes MUST fail!
+                    assert part_info.get("WritableVolume") is False, f"Expected read-only volume, got {part_info}"
+                    marker = mountpoint / "DJ_Sets/exfat-gpt-check.txt"
+                    assert marker.read_text() == "Native pure-Go GPT + exFAT works on macOS USB stack!\n"
+                    try:
+                        (mountpoint / "should-fail.txt").write_text("nope")
+                        raise AssertionError("Write succeeded on a hardware write-protected (-readonly) USB drive!")
+                    except OSError:
+                        pass
+                    return False
+
+                run_cycle(exfat_drive, "EXFATG", "exfat-gpt-rw", exfat_cycle_1, readonly=False)
+                print("PASS Suite 2a: pure-Go GPT + exFAT mounted as USB, written & ejected via DiskArbitration")
+                run_cycle(exfat_drive, "EXFATG", "exfat-gpt-ro", exfat_cycle_2_readonly, readonly=True)
+                print("PASS Suite 2b: GPT + exFAT persisted and enforced hardware Read-Only (-readonly / SCSI WP=1)")
+
+                # Confirm server-side pure-Go fsbrowse can also read the file macOS just wrote to exFAT+GPT!
+                browse = api(f'/api/v1/drives/{exfat_drive["id"]}/files?path=/DJ_Sets')
+                names = [e["name"] for e in browse["entries"]]
+                assert "exfat-gpt-check.txt" in names, f"Server fsbrowse did not see macOS-written exFAT file: {browse}"
+                print("PASS Suite 2c: Server pure-Go fsbrowse read back macOS-written file inside GPT+exFAT image!")
+                print("PASS: ALL macOS 26 end-to-end virtual USB tests succeeded!")
             finally:
                 server.terminate()
                 server.wait(timeout=20)

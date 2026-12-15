@@ -21,11 +21,15 @@ services:
       DRIVERELAY_ADMIN_PASSWORD: "change-me-please"
       # Optional: hostname or IP Macs should dial for port 3242 (defaults to the host they used for the web/API).
       # DRIVERELAY_TUNNEL_HOST: "relay.example.com"
+      # Optional: 32-byte hex/base64 master key for encrypting cloud/OIDC/webhook secrets (auto-generated in /data/tls/master.key if unset).
+      # DRIVERELAY_MASTER_KEY: ""
     volumes:
       # Database, drive images, snapshots, TLS identity. Back this up.
       # For a TrueNAS/ZFS dataset use a bind mount instead and `chown 65532:65532` it, e.g.:
       #   - /mnt/tank/driverelay:/data
       - driverelay-data:/data
+    tmpfs:
+      - /tmp
     read_only: true
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]

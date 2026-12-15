@@ -8,7 +8,10 @@ struct StatusBadge: View {
     var body: some View {
         let (text, color): (String, Color) = {
             if drive.isFenced { return ("Needs recovery", .red) }
-            if drive.isLeased { return ("In use", .orange) }
+            if drive.isLeased {
+                if drive.live?.readOnly == true { return ("Read-only", .blue) }
+                return ("In use", .orange)
+            }
             if drive.needsCheck { return ("Needs check", .orange) }
             return ("Ready", .green)
         }()
@@ -28,8 +31,18 @@ struct DriveRow: View {
     private var isMine: Bool {
         switch connection.state {
         case .connecting(let n), .ejecting(let n): return n == drive.name
-        case .connected(let n, _, _): return n == drive.name
+        case .connected(let n, _, _, _): return n == drive.name
         default: return false
+        }
+    }
+
+    private var syncSubtitle: String? {
+        guard drive.syncPolicy?.enabled == true else { return nil }
+        guard let j = drive.lastSync else { return "Cloud backup configured" }
+        switch j.state {
+        case "running", "queued": return "Cloud sync in progress…"
+        case "failed": return "Cloud sync failed"
+        default: return "Cloud synced"
         }
     }
 
@@ -37,11 +50,22 @@ struct DriveRow: View {
         HStack(alignment: .center, spacing: 10) {
             Image(systemName: "externaldrive.fill").font(.title2).foregroundStyle(.secondary)
             VStack(alignment: .leading, spacing: 2) {
-                Text(drive.name).font(.headline)
-                Text("\(formatBytes(drive.usedBytes)) of \(formatBytes(drive.capacityBytes)) · \(drive.filesystem.uppercased())")
+                HStack(spacing: 6) {
+                    Text(drive.name).font(.headline)
+                    if drive.writeThrough == true {
+                        Text("WT")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.18), in: Capsule())
+                            .help("Write-Through durability (SCSI WCE=0)")
+                    }
+                }
+                Text("\(formatBytes(drive.usedBytes)) of \(formatBytes(drive.capacityBytes)) · \(drive.filesystem.uppercased()) · \(drive.schemeLabel)")
                     .font(.caption).foregroundStyle(.secondary)
                 if drive.isLeased, !isMine, let who = drive.lease.holderClient {
-                    Text("Write owner: \(who)").font(.caption2).foregroundStyle(.secondary)
+                    Text("Owner: \(who)").font(.caption2).foregroundStyle(.secondary)
+                } else if let sync = syncSubtitle {
+                    Text(sync).font(.caption2).foregroundStyle(.secondary)
                 }
             }
             Spacer()
@@ -54,15 +78,38 @@ struct DriveRow: View {
     @ViewBuilder private var action: some View {
         if isMine {
             switch connection.state {
-            case .connecting: ProgressView().controlSize(.small)
-            case .ejecting: ProgressView().controlSize(.small)
-            default: Button("Eject") { connection.safeDisconnect() }.buttonStyle(.borderedProminent)
+            case .connecting, .ejecting:
+                ProgressView().controlSize(.small)
+            default:
+                Button("Eject") { connection.safeDisconnect() }.buttonStyle(.borderedProminent)
             }
         } else {
-            let allowed = drive.canConnect(clientID: ClientID.value)
-            Button("Connect") { model.connect(drive) }
-                .disabled(!allowed || connection.state.isActive)
-                .help(allowed ? "Attach as a USB drive" : "This drive can't be connected right now")
+            let canRW = drive.canConnect(clientID: ClientID.value, readOnly: false)
+            let canRO = drive.canConnect(clientID: ClientID.value, readOnly: true)
+            if canRW {
+                Menu {
+                    Button("Connect (Read / Write)") { model.connect(drive, readOnly: false) }
+                    Button("Connect Read-Only (Write-Protected)") { model.connect(drive, readOnly: true) }
+                    if model.isAdmin, drive.syncPolicy?.enabled == true {
+                        Divider()
+                        Button("Sync to Cloud Now") { Task { await model.triggerSync(drive) } }
+                    }
+                } label: {
+                    Text("Connect")
+                } primaryAction: {
+                    model.connect(drive, readOnly: false)
+                }
+                .disabled(connection.state.isActive)
+                .help("Attach as a USB flash drive (click arrow for Read-Only)")
+            } else if canRO {
+                Button("Connect RO") { model.connect(drive, readOnly: true) }
+                    .disabled(connection.state.isActive)
+                    .help("Attach as a hardware write-protected USB flash drive")
+            } else {
+                Button("Connect") {}
+                    .disabled(true)
+                    .help("This drive can't be connected right now")
+            }
         }
     }
 }
@@ -78,17 +125,23 @@ struct ConnectionBanner: View {
             if let m = connection.ejectMessage {
                 Label(m, systemImage: "hand.raised.fill").foregroundStyle(.orange).font(.callout)
             }
-            if case .connected = connection.state {
-                Button("Emergency disconnect…", role: .destructive) {
-                    let a = NSAlert()
-                    a.messageText = "Emergency disconnect?"
-                    a.informativeText = "This cuts the USB connection without unmounting. Files may be lost or corrupted, and the drive will be fenced until an administrator recovers and checks it. Use Eject instead unless the drive is stuck."
-                    a.alertStyle = .critical
-                    a.addButton(withTitle: "Cut connection")
-                    a.addButton(withTitle: "Cancel")
-                    if a.runModal() == .alertFirstButtonReturn { connection.emergencyDisconnect() }
+            if case .connected(_, _, _, let ro) = connection.state {
+                HStack(spacing: 10) {
+                    if ro {
+                        Label("Hardware write-protected (read-only)", systemImage: "lock.fill")
+                            .font(.caption).foregroundStyle(.blue)
+                    }
+                    Button("Emergency disconnect…", role: .destructive) {
+                        let a = NSAlert()
+                        a.messageText = "Emergency disconnect?"
+                        a.informativeText = "This cuts the USB connection without unmounting. Files may be lost or corrupted, and the drive will be fenced until an administrator recovers and checks it. Use Eject instead unless the drive is stuck."
+                        a.alertStyle = .critical
+                        a.addButton(withTitle: "Cut connection")
+                        a.addButton(withTitle: "Cancel")
+                        if a.runModal() == .alertFirstButtonReturn { connection.emergencyDisconnect() }
+                    }
+                    .controlSize(.small)
                 }
-                .controlSize(.small)
             }
         }
     }
@@ -129,6 +182,7 @@ struct MenuView: View {
             Divider()
             HStack {
                 Button("Open DriveRelay") { open(.drives) }
+                Button("Replicate…") { open(.replicate) }
                 Button("Settings…") { open(.settings) }
                 Spacer()
                 Button("Quit") {
@@ -143,7 +197,7 @@ struct MenuView: View {
             .controlSize(.small)
         }
         .padding(14)
-        .frame(width: 400)
+        .frame(width: 420)
     }
 }
 
@@ -155,28 +209,242 @@ struct MainWindow: View {
     var body: some View {
         TabView(selection: $model.selectedTab) {
             DrivesTab().tabItem { Label("Drives", systemImage: "externaldrive") }.tag(Tab.drives)
+            ReplicateTab().tabItem { Label("Replicate", systemImage: "arrow.left.arrow.right.circle") }.tag(Tab.replicate)
             ActivityTab(connection: model.connection).tabItem { Label("Activity", systemImage: "list.bullet.rectangle") }.tag(Tab.activity)
             SettingsTab().tabItem { Label("Settings", systemImage: "gearshape") }.tag(Tab.settings)
         }
-        .frame(minWidth: 560, minHeight: 420)
+        .frame(minWidth: 620, minHeight: 480)
         .padding()
     }
 }
 
 struct DrivesTab: View {
     @EnvironmentObject var model: AppModel
+    @State private var showCreate = false
+
     var body: some View {
-        VStack(alignment: .leading) {
+        VStack(alignment: .leading, spacing: 8) {
+            if model.isSignedIn {
+                HStack {
+                    Text("Virtual USB Drives").font(.title3.weight(.semibold))
+                    Spacer()
+                    if model.isAdmin {
+                        Button { showCreate = true } label: { Label("New Drive", systemImage: "plus") }
+                    }
+                    Button { Task { await model.refresh() } } label: { Image(systemName: "arrow.clockwise") }
+                        .help("Refresh drive list")
+                }
+            }
             if !model.isSignedIn {
                 ContentUnavailableLikeView(title: "Not signed in", message: "Open Settings and sign in to your DriveRelay server.")
             } else if model.drives.isEmpty {
-                ContentUnavailableLikeView(title: "No drives", message: "Ask an administrator to create a drive and share it with you.")
+                ContentUnavailableLikeView(title: "No drives", message: model.isAdmin ? "Click New Drive to create your first virtual USB drive." : "Ask an administrator to create a drive and share it with you.")
             } else {
                 List(model.drives) { d in DriveRow(connection: model.connection, drive: d).environmentObject(model) }
             }
             ConnectionBanner(connection: model.connection)
+            if let notice = model.statusNotice { Text(notice).font(.caption).foregroundStyle(.green) }
             if let e = model.lastError { Text(e).font(.caption).foregroundStyle(.red) }
         }
+        .sheet(isPresented: $showCreate) {
+            CreateDriveSheet(isPresented: $showCreate).environmentObject(model)
+        }
+    }
+}
+
+struct CreateDriveSheet: View {
+    @EnvironmentObject var model: AppModel
+    @Binding var isPresented: Bool
+    @State private var name = ""
+    @State private var filesystem = "fat32"
+    @State private var scheme = "mbr"
+    @State private var capacityGiB: Int64 = 64
+    @State private var label = ""
+    @State private var profile = "dj"
+    @State private var writeThrough = false
+    @State private var busy = false
+    @State private var err: String?
+
+    private var sizes: [Int64] {
+        (scheme == "gpt" && filesystem != "fat32")
+            ? [8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192]
+            : [8, 16, 32, 64, 128, 256, 512, 1024]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("New Virtual USB Drive").font(.title3.weight(.semibold))
+            Form {
+                TextField("Name", text: $name, prompt: Text("Main DJ USB"))
+                Picker("Filesystem", selection: $filesystem) {
+                    Text("FAT32 (rekordbox & CDJs)").tag("fat32")
+                    Text("exFAT (>4 GiB files, up to 16 TiB)").tag("exfat")
+                    Text("Raw (format in Disk Utility)").tag("raw")
+                }
+                Picker("Partition table", selection: $scheme) {
+                    Text("MBR (universal DJ compatibility)").tag("mbr")
+                    Text("GPT (modern, >2 TiB support)").tag("gpt")
+                    if filesystem == "raw" {
+                        Text("None (unpartitioned)").tag("none")
+                    }
+                }
+                Picker("Capacity (sparse)", selection: $capacityGiB) {
+                    ForEach(sizes, id: \.self) { g in
+                        Text(g >= 1024 ? "\(g / 1024) TiB" : "\(g) GiB").tag(g)
+                    }
+                }
+                TextField("Volume label (optional)", text: $label)
+                Picker("Profile", selection: $profile) {
+                    Text("DJ (rekordbox)").tag("dj")
+                    Text("Generic").tag("generic")
+                }
+                Toggle("Write-Through durability (SCSI WCE=0)", isOn: $writeThrough)
+            }
+            .formStyle(.grouped)
+            if let err { Text(err).font(.caption).foregroundStyle(.red) }
+            HStack {
+                Spacer()
+                Button("Cancel") { isPresented = false }
+                Button(busy ? "Creating…" : "Create") {
+                    busy = true
+                    err = nil
+                    Task {
+                        do {
+                            try await model.createDrive(
+                                name: name,
+                                capacityBytes: capacityGiB * (1 << 30),
+                                filesystem: filesystem,
+                                partitionScheme: scheme,
+                                label: label,
+                                profile: profile,
+                                writeThrough: writeThrough
+                            )
+                            isPresented = false
+                        } catch {
+                            err = error.localizedDescription
+                        }
+                        busy = false
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(busy || name.trimmingCharacters(in: .whitespaces).isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
+    }
+}
+
+// MARK: physical USB replicator
+
+struct ReplicateTab: View {
+    @EnvironmentObject var model: AppModel
+    @State private var selectedPhysicalID: String = ""
+    @State private var direction: Int = 0 // 0 = Virtual -> Physical, 1 = Physical -> Virtual
+    @State private var verifyChecksums = true
+    @State private var deleteExtra = false
+
+    private var selectedPhysical: ExternalVolume? {
+        model.physicalVolumes.first { $0.id == selectedPhysicalID } ?? model.physicalVolumes.first
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Physical USB Replication").font(.title3.weight(.semibold))
+                Spacer()
+                Button { model.refreshVolumes() } label: { Label("Scan USB Drives", systemImage: "arrow.clockwise") }
+                    .disabled(model.replicationRunning)
+            }
+            Text("Transfer your completed virtual USB export (including PIONEER/ metadata and hidden files) onto a real physical USB stick incrementally, or import a physical stick into DriveRelay. Internal system disks are strictly excluded.")
+                .font(.caption).foregroundStyle(.secondary)
+
+            Form {
+                Section("Connected Virtual Drive") {
+                    if let virt = model.mountedVirtual {
+                        LabeledContent("Volume", value: "\(virt.name) (\(virt.filesystem.uppercased()), \(formatBytes(virt.totalBytes)))")
+                        LabeledContent("Mount", value: virt.mountPath.path)
+                    } else {
+                        Text("Connect a DriveRelay virtual drive in the Drives tab first.")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Section("Physical External USB Stick") {
+                    if model.physicalVolumes.isEmpty {
+                        Text("No writable external physical USB sticks detected. Plug in a USB stick and click Scan USB Drives.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Picker("Target USB stick", selection: $selectedPhysicalID) {
+                            ForEach(model.physicalVolumes) { v in
+                                Text("\(v.name) — \(formatBytes(v.freeBytes)) free of \(formatBytes(v.totalBytes)) (\(v.filesystem.uppercased()), \(v.bsdWholeDisk))").tag(v.id)
+                            }
+                        }
+                        .onAppear {
+                            if selectedPhysicalID.isEmpty, let first = model.physicalVolumes.first {
+                                selectedPhysicalID = first.id
+                            }
+                        }
+                    }
+                }
+                Section("Options") {
+                    Picker("Direction", selection: $direction) {
+                        Text("Virtual Drive → Physical USB Stick").tag(0)
+                        Text("Physical USB Stick → Virtual Drive").tag(1)
+                    }
+                    Toggle("Verify SHA-256 checksums after copying", isOn: $verifyChecksums)
+                    Toggle("Mirror exactly (delete extra files on destination)", isOn: $deleteExtra)
+                }
+            }
+            .formStyle(.grouped)
+
+            if let prog = model.replicationProgress, model.replicationRunning {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("Syncing \(prog.filesDone)/\(prog.filesTotal) files — \(formatBytes(prog.bytesCopied)) / \(formatBytes(prog.bytesTotal))")
+                            .font(.caption)
+                        Spacer()
+                        Button("Cancel") { model.cancelReplication() }.controlSize(.small)
+                    }
+                    ProgressView(value: prog.bytesTotal > 0 ? Double(prog.bytesCopied) / Double(prog.bytesTotal) : 0)
+                    Text(prog.currentFile).font(.caption2).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+            }
+
+            if let sum = model.replicationSummary {
+                Label("Done: \(sum.filesCopied) copied, \(sum.filesSkipped) unchanged, \(sum.filesDeleted) removed (\(formatBytes(sum.bytesCopied))).", systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(.green).font(.callout)
+            }
+            if let err = model.replicationError {
+                Label(err, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.red).font(.callout)
+            }
+
+            HStack {
+                Button("Start Replication") {
+                    guard let virt = model.mountedVirtual, let phys = selectedPhysical else { return }
+                    let src = direction == 0 ? virt.mountPath : phys.mountPath
+                    let dst = direction == 0 ? phys.mountPath : virt.mountPath
+                    let dstName = direction == 0 ? phys.name : virt.name
+                    if deleteExtra {
+                        let a = NSAlert()
+                        a.messageText = "Mirror and delete extra files on \(dstName)?"
+                        a.informativeText = "Files on \(dstName) that do not exist in the source will be permanently deleted."
+                        a.alertStyle = .warning
+                        a.addButton(withTitle: "Mirror")
+                        a.addButton(withTitle: "Cancel")
+                        if a.runModal() != .alertFirstButtonReturn { return }
+                    }
+                    model.startReplication(source: src, destination: dst, deleteExtra: deleteExtra, verifyChecksums: verifyChecksums)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.replicationRunning || model.mountedVirtual == nil || selectedPhysical == nil)
+
+                if let phys = selectedPhysical {
+                    Button("Safe Eject \(phys.name)") { model.ejectPhysicalVolume(phys) }
+                        .disabled(model.replicationRunning)
+                }
+            }
+        }
+        .onAppear { model.refreshVolumes() }
     }
 }
 
@@ -193,15 +461,31 @@ struct ContentUnavailableLikeView: View {
 }
 
 struct ActivityTab: View {
+    @EnvironmentObject var model: AppModel
     @ObservedObject var connection: ConnectionManager
     var body: some View {
-        if connection.activity.isEmpty {
-            ContentUnavailableLikeView(title: "No activity yet", message: "Connection events appear here.")
-        } else {
-            List(connection.activity) { line in
-                HStack(alignment: .firstTextBaseline) {
-                    Text(line.date, style: .time).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                    Text(line.text).foregroundStyle(line.isError ? Color.red : Color.primary)
+        VStack(alignment: .leading, spacing: 8) {
+            if let d = model.connectedDrive, let live = d.live {
+                HStack(spacing: 16) {
+                    Label("Read: \(formatUIntBytes(live.readBytes))", systemImage: "arrow.down.circle")
+                    Label("Written: \(formatUIntBytes(live.writeBytes))", systemImage: "arrow.up.circle")
+                    Label("SCSI cmds: \(live.scsiCommands ?? 0)", systemImage: "cpu")
+                    if let errs = live.scsiErrors, errs > 0 {
+                        Label("Errors: \(errs)", systemImage: "exclamationmark.triangle").foregroundStyle(.red)
+                    }
+                }
+                .font(.caption.monospacedDigit())
+                .padding(8)
+                .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+            }
+            if connection.activity.isEmpty {
+                ContentUnavailableLikeView(title: "No activity yet", message: "Connection and replication events appear here.")
+            } else {
+                List(connection.activity) { line in
+                    HStack(alignment: .firstTextBaseline) {
+                        Text(line.date, style: .time).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        Text(line.text).foregroundStyle(line.isError ? Color.red : Color.primary)
+                    }
                 }
             }
         }
@@ -218,15 +502,31 @@ struct SettingsTab: View {
     var body: some View {
         Form {
             Section("Server") {
-                TextField("Address", text: $server, prompt: Text("https://relay.example.com"))
-                    .onAppear { server = model.serverText }
+                HStack {
+                    TextField("Address", text: $server, prompt: Text("https://relay.example.com"))
+                        .onAppear {
+                            server = model.serverText
+                            if !server.isEmpty { Task { await model.fetchOIDCProviders(for: server) } }
+                        }
+                        .onSubmit { Task { await model.fetchOIDCProviders(for: server) } }
+                    if !model.isSignedIn {
+                        Button("Check SSO") { Task { await model.fetchOIDCProviders(for: server) } }
+                            .controlSize(.small)
+                            .disabled(server.isEmpty)
+                    }
+                }
                 if let u = ServerAddress.normalize(server), ServerAddress.isInsecureRemote(u) {
                     Label("Plain http:// over the internet exposes your sign-in. Use https:// for a remote server.", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange).font(.caption)
                 }
                 if model.isSignedIn {
-                    LabeledContent("Signed in as", value: model.username ?? "")
-                    Button("Sign out") { model.signOut() }
+                    LabeledContent("Signed in as", value: "\(model.username ?? "") (\(model.userRole))")
+                    HStack {
+                        Button("Sign out") { model.signOut() }
+                        if model.isAdmin {
+                            Button("Export Server Diagnostics…") { Task { await model.exportDiagnostics() } }
+                        }
+                    }
                 } else {
                     TextField("Username", text: $user)
                     SecureField("Password", text: $pass)
@@ -235,6 +535,17 @@ struct SettingsTab: View {
                         Task { await model.signIn(server: server, user: user, password: pass); pass = ""; busy = false }
                     }
                     .disabled(busy || server.isEmpty || user.isEmpty || pass.isEmpty)
+
+                    if !model.oidcProviders.isEmpty {
+                        Divider()
+                        ForEach(model.oidcProviders) { prov in
+                            Button("Sign in with \(prov.name)") {
+                                busy = true
+                                Task { await model.signInWithOIDC(server: server, provider: prov); busy = false }
+                            }
+                            .disabled(busy)
+                        }
+                    }
                 }
                 if let e = model.lastError { Text(e).font(.caption).foregroundStyle(.red) }
             }
@@ -243,9 +554,7 @@ struct SettingsTab: View {
                 if !model.usbip.isUsable {
                     Text("The USB component is included in DriveRelay. Reinstall DriveRelay from its DMG if this component is missing or damaged.")
                         .font(.caption).foregroundStyle(.secondary)
-                    HStack {
-                        Button("Re-check") { Task { await model.refresh() } }
-                    }
+                    Button("Re-check") { Task { await model.refresh() } }
                 }
             }
             Section("Updates") {
@@ -258,6 +567,14 @@ struct SettingsTab: View {
             }
             Section("General") {
                 Toggle("Launch at login", isOn: Binding(get: { model.launchAtLogin }, set: { model.setLaunchAtLogin($0) }))
+                if model.isSignedIn && !model.drives.isEmpty {
+                    Picker("Auto-connect on launch", selection: $model.autoConnectDriveID) {
+                        Text("None").tag("")
+                        ForEach(model.drives) { d in
+                            Text(d.name).tag(d.id)
+                        }
+                    }
+                }
                 LabeledContent("This Mac's client id", value: ClientID.value)
             }
         }

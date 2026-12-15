@@ -33,6 +33,9 @@ echo "==> Bundled signed USB component"
 bash scripts/bundle-usbip.sh "$APP"
 cp "$ROOT/docs/THIRD_PARTY.md" "$APP/Contents/Resources/THIRD_PARTY.txt"
 
+echo "==> App icon (AppIcon.icns)"
+swift scripts/make-icon.swift "$APP/Contents/Resources/AppIcon.icns"
+
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -41,6 +44,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleDisplayName</key><string>DriveRelay</string>
   <key>CFBundleIdentifier</key><string>app.driverelay.client</string>
   <key>CFBundleExecutable</key><string>DriveRelay</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>${SHORT}</string>
   <key>CFBundleVersion</key><string>${NUM}</string>

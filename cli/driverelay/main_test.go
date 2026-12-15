@@ -68,7 +68,7 @@ func (f *fakeServer) releases() []bool {
 func TestConnectReleasesCleanlyWhenUSBIPClientCannotStart(t *testing.T) {
 	f := newFake(t, 200)
 	c := client.New(f.srv.URL, "tok")
-	code := runConnect(context.Background(), c, &config{ClientID: "me"}, events{json: true}, "Test", "/nonexistent/usbip-binary", false)
+	code := runConnect(context.Background(), c, &config{ClientID: "me"}, events{json: true}, "Test", "/nonexistent/usbip-binary", false, false)
 	if code == 0 {
 		t.Fatal("expected failure exit code")
 	}
@@ -82,7 +82,7 @@ func TestConnectLeaseLostIsEmergencyRelease(t *testing.T) {
 	c := client.New(f.srv.URL, "tok")
 	done := make(chan int, 1)
 	go func() {
-		done <- runConnect(context.Background(), c, &config{ClientID: "me"}, events{json: true}, "Test", "sleep 60", false)
+		done <- runConnect(context.Background(), c, &config{ClientID: "me"}, events{json: true}, "Test", "sleep 60", false, false)
 	}()
 	select {
 	case code := <-done:
@@ -102,7 +102,7 @@ func TestEmergencySignalFencesInsteadOfCleanRelease(t *testing.T) {
 	c := client.New(f.srv.URL, "tok")
 	done := make(chan int, 1)
 	go func() {
-		done <- runConnect(context.Background(), c, &config{ClientID: "me"}, events{json: true}, "Test", "sleep 60", false)
+		done <- runConnect(context.Background(), c, &config{ClientID: "me"}, events{json: true}, "Test", "sleep 60", false, false)
 	}()
 	time.Sleep(1500 * time.Millisecond) // let it attach and start the child
 	syscall.Kill(os.Getpid(), syscall.SIGUSR1)

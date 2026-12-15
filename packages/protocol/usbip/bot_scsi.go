@@ -332,7 +332,7 @@ func (d *MassStorageDevice) HandleBulkOut(data []byte) (int32, uint32) {
 			d.transferred += n
 		}
 		if d.dataOutRemain == 0 {
-			if d.dataOutFUA && !d.dataOutDrop {
+			if (d.dataOutFUA || d.identity.WriteThrough) && !d.dataOutDrop {
 				if err := d.backend.Sync(); err != nil {
 					d.Stats.SCSIErrors.Add(1)
 					d.setSenseLocked(senseMediumError, 0x0C, 0x00)
@@ -826,10 +826,14 @@ func (d *MassStorageDevice) handleInquiryLocked(flags byte, cdb []byte) {
 }
 
 func (d *MassStorageDevice) modePagesLocked(pageCode byte) ([]byte, bool) {
+	wce := byte(0x04) // WCE=1 (write cache enabled so host issues SYNCHRONIZE CACHE on flush/eject)
+	if d.identity.WriteThrough {
+		wce = 0x00 // WCE=0 (write-through: every write synced durably before CSW GOOD)
+	}
 	cachingPage := []byte{
 		0x08, // Page code: Caching
 		0x12, // Page length (18 bytes)
-		0x04, // WCE=1 (write cache enabled so host issues SYNCHRONIZE CACHE on flush/eject), RCD=0
+		wce,
 		0x00,
 		0xFF, 0xFF, // Disable prefetch transfer length
 		0x00, 0x00, // Minimum prefetch

@@ -1,16 +1,21 @@
 import Foundation
+import AppKit
 import IOKit
+import DiskArbitration
 
-/// Finds the BSD whole-disk(s) macOS created for our virtual USB device and ejects them through
-/// `diskutil`, which unmounts every volume first and refuses (listing the blocking process)
-/// if something still has files open. We never force.
+/// Finds the BSD whole-disk(s) macOS created for our virtual USB device via native IOKit
+/// and safely unmounts + ejects them via native DiskArbitration (with `diskutil` fallback).
+/// Never uses force unmount; if an app (e.g. rekordbox) has open files, returns `.busy` with
+/// the blocking process when known.
 enum Ejector {
-    enum Result: Equatable {
+    enum Result: Equatable, Sendable {
         case ejected
         case noDisk            // macOS shows no disk for this device (nothing mounted)
         case busy(String)      // something is using the volume
         case failed(String)
     }
+
+    // MARK: Native IOKit whole-disk discovery
 
     /// Native IOKit lookup: enumerates whole `IOMedia` objects and walks ancestor services in
     /// `kIOServicePlane` looking for a matching USB or SCSI serial number.
@@ -92,6 +97,8 @@ enum Ejector {
         }
         return false
     }
+
+    // MARK: Fallback plist / profiler parsers (unit-tested)
 
     /// Collects whole-disk `BSD Name` entries from `ioreg -r -l -c IOUSBHostDevice -a` plist output
     /// under any USB device whose serial matches.
@@ -191,21 +198,132 @@ enum Ejector {
         return ([], nil)
     }
 
+    // MARK: Native DiskArbitration unmount + eject
+
+    private final class DAResultBox {
+        let sem = DispatchSemaphore(value: 0)
+        var status: DAReturn = 0
+        var hasDissenter = false
+        var dissenterPID: pid_t = 0
+        var dissenterText: String?
+    }
+
+    private static let daCallback: @convention(c) (DADisk, DADissenter?, UnsafeMutableRawPointer?) -> Void = { _, dissenter, context in
+        guard let context else { return }
+        let box = Unmanaged<DAResultBox>.fromOpaque(context).takeRetainedValue()
+        if let dissenter {
+            box.hasDissenter = true
+            box.status = DADissenterGetStatus(dissenter)
+            box.dissenterPID = DADissenterGetProcessID(dissenter)
+            if let s = DADissenterGetStatusString(dissenter) as String? {
+                box.dissenterText = s
+            }
+        }
+        box.sem.signal()
+    }
+
+    private static func processName(pid: pid_t) -> String? {
+        guard pid > 0 else { return nil }
+        let r = run("/bin/ps", ["-p", "\(pid)", "-o", "comm="])
+        if r.status == 0 {
+            let trimmed = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return URL(fileURLWithPath: trimmed).lastPathComponent
+            }
+        }
+        return nil
+    }
+
+    private static func describeDissenter(_ box: DAResultBox) -> String {
+        var parts: [String] = []
+        if let text = box.dissenterText, !text.isEmpty {
+            parts.append(text)
+        }
+        if box.dissenterPID > 0 {
+            if let name = processName(pid: box.dissenterPID) {
+                parts.append("Blocked by \(name) (PID \(box.dissenterPID))")
+            } else {
+                parts.append("Blocked by PID \(box.dissenterPID)")
+            }
+        }
+        if parts.isEmpty {
+            parts.append("Volume is busy or dissented (status \(String(format: "0x%x", box.status)))")
+        }
+        return parts.joined(separator: " — ")
+    }
+
+    /// Safely unmounts every volume on `bsdWholeDisk` (never forced) and ejects it through
+    /// native DiskArbitration. Returns `nil` if DiskArbitration is unavailable so the caller
+    /// can fall back to `diskutil`.
+    static func ejectBSDDiskViaDiskArbitration(_ bsdWholeDisk: String) -> Result? {
+        guard let session = DASessionCreate(kCFAllocatorDefault) else { return nil }
+        let queue = DispatchQueue(label: "app.driverelay.diskarbitration")
+        DASessionSetDispatchQueue(session, queue)
+        defer { DASessionSetDispatchQueue(session, nil) }
+
+        let bsd = bsdWholeDisk.replacingOccurrences(of: "/dev/", with: "")
+        guard let disk = DADiskCreateFromBSDName(kCFAllocatorDefault, session, bsd) else { return nil }
+
+        // Step 1: Unmount whole disk cleanly (NEVER kDADiskUnmountOptionForce).
+        let unmountBox = DAResultBox()
+        let unmountCtx = Unmanaged.passRetained(unmountBox).toOpaque()
+        DADiskUnmount(disk, DADiskUnmountOptions(kDADiskUnmountOptionWhole), daCallback, unmountCtx)
+        if unmountBox.sem.wait(timeout: .now() + 25) == .timedOut {
+            return .busy("Timed out waiting for \(bsd) to unmount cleanly")
+        }
+        if unmountBox.hasDissenter && unmountBox.status != DAReturn(truncatingIfNeeded: kDAReturnNotMounted) {
+            return .busy(describeDissenter(unmountBox))
+        }
+
+        // Step 2: Eject the media (flushes device & issues SCSI START STOP UNIT eject).
+        let ejectBox = DAResultBox()
+        let ejectCtx = Unmanaged.passRetained(ejectBox).toOpaque()
+        DADiskEject(disk, DADiskEjectOptions(kDADiskEjectOptionDefault), daCallback, ejectCtx)
+        if ejectBox.sem.wait(timeout: .now() + 25) == .timedOut {
+            return .busy("Timed out waiting for \(bsd) to eject cleanly")
+        }
+        if ejectBox.hasDissenter {
+            let msg = describeDissenter(ejectBox)
+            if ejectBox.status == DAReturn(truncatingIfNeeded: kDAReturnBusy)
+                || ejectBox.status == DAReturn(truncatingIfNeeded: kDAReturnExclusiveAccess)
+                || ejectBox.dissenterPID > 0 {
+                return .busy(msg)
+            }
+            // Some raw/unmounted virtual disks have already vanished after unmount; confirm via IOKit/diskutil.
+            let check = run("/usr/sbin/diskutil", ["info", "/dev/\(bsd)"])
+            if check.status != 0 {
+                return .ejected
+            }
+            return .failed(msg)
+        }
+        return .ejected
+    }
+
+    static func ejectBSDDisk(_ bsdWholeDisk: String) -> Result {
+        if let daResult = ejectBSDDiskViaDiskArbitration(bsdWholeDisk) {
+            return daResult
+        }
+        let bsd = bsdWholeDisk.replacingOccurrences(of: "/dev/", with: "")
+        let r = run("/usr/sbin/diskutil", ["eject", "/dev/\(bsd)"])
+        if r.status != 0 {
+            let msg = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
+            let lower = msg.lowercased()
+            if lower.contains("dissented") || lower.contains("busy") || lower.contains("in use")
+                || lower.contains("failed to unmount") || lower.contains("timed out") {
+                return .busy(msg)
+            }
+            return .failed(msg)
+        }
+        return .ejected
+    }
+
     static func eject(serial: String) -> Result {
         let (disks, inspectErr) = findDisks(serial: serial)
         if let inspectErr { return .failed(inspectErr) }
         if disks.isEmpty { return .noDisk }
         for d in disks {
-            let r = run("/usr/sbin/diskutil", ["eject", "/dev/\(d)"])
-            if r.status != 0 {
-                let msg = r.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                let lower = msg.lowercased()
-                if lower.contains("dissented") || lower.contains("busy") || lower.contains("in use")
-                    || lower.contains("failed to unmount") || lower.contains("timed out") {
-                    return .busy(msg)
-                }
-                return .failed(msg)
-            }
+            let res = ejectBSDDisk(d)
+            if res != .ejected { return res }
         }
         return .ejected
     }

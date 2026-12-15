@@ -2,7 +2,7 @@ name: macOS app
 on:
   push:
     branches: [main]
-    paths: ["apps/macos/**", "cli/**", "packages/client/**", ".github/workflows/macos.yml"]
+    paths: ["apps/macos/**", "cli/**", "packages/**", "services/server/**", ".github/workflows/macos.yml"]
   workflow_dispatch:
 concurrency:
   group: macos-${{ github.ref }}

@@ -6,26 +6,75 @@ struct Lease: Codable, Equatable {
     var epoch: Int64?
 }
 
+struct LiveStats: Codable, Equatable {
+    var attached: Bool?
+    var session: String?
+    var epoch: Int64?
+    var readOnly: Bool?
+    var readBytes: UInt64?
+    var writeBytes: UInt64?
+    var scsiCommands: UInt64?
+    var scsiErrors: UInt64?
+    var syncOps: UInt64?
+}
+
+struct SyncPolicySummary: Codable, Equatable {
+    var providerId: String
+    var mode: String
+    var syncOnEject: Bool
+    var enabled: Bool
+}
+
+struct SyncJobSummary: Codable, Equatable {
+    var id: String
+    var state: String
+    var mode: String
+    var trigger: String
+    var bytesUploaded: Int64?
+    var error: String?
+    var finishedAt: Int64?
+    var createdAt: Int64?
+}
+
+struct OIDCProviderInfo: Codable, Identifiable, Equatable {
+    var id: String
+    var name: String
+}
+
 struct Drive: Codable, Identifiable, Equatable {
     var id: String
     var name: String
     var capacityBytes: Int64
     var usedBytes: Int64?
     var filesystem: String
+    var partitionScheme: String?
+    var profile: String?
+    var writeThrough: Bool?
     var usbSerial: String
     var access: String
     var needsCheck: Bool
     var archivedAt: Int64?
     var lease: Lease
+    var live: LiveStats?
+    var syncPolicy: SyncPolicySummary?
+    var lastSync: SyncJobSummary?
 
+    var schemeLabel: String { (partitionScheme ?? "mbr").uppercased() }
     var isFenced: Bool { lease.state == "fenced" }
     var isLeased: Bool { lease.state == "active" }
-    func canConnect(clientID: String) -> Bool {
-        guard access == "write", archivedAt == nil else { return false }
+
+    func canConnect(clientID: String, readOnly: Bool = false) -> Bool {
+        guard archivedAt == nil else { return false }
+        if readOnly {
+            guard access == "read" || access == "write" else { return false }
+        } else {
+            guard access == "write" else { return false }
+        }
         if lease.state == "free" { return true }
         return lease.state == "active" && lease.holderClient == clientID
     }
-    var canConnect: Bool { canConnect(clientID: "") }
+    var canConnect: Bool { canConnect(clientID: "", readOnly: false) }
+    var canConnectReadOnly: Bool { canConnect(clientID: "", readOnly: true) }
 }
 
 struct ServerEvent: Codable, Identifiable {
@@ -57,14 +106,14 @@ struct API {
         return d
     }()
 
-    private func request(_ method: String, _ path: String, body: [String: String]? = nil) async throws -> Data {
+    private func request(_ method: String, _ path: String, jsonBody: [String: Any]? = nil, timeout: TimeInterval = 15) async throws -> Data {
         guard let url = URL(string: path, relativeTo: base) else { throw APIError(message: "Invalid server address") }
-        var req = URLRequest(url: url, timeoutInterval: 15)
+        var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method
         if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
-        if let body {
+        if let jsonBody {
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            req.httpBody = try JSONSerialization.data(withJSONObject: jsonBody)
         }
         let data: Data
         let resp: URLResponse
@@ -82,8 +131,12 @@ struct API {
     }
 
     func login(username: String, password: String) async throws -> LoginResult {
-        let data = try await request("POST", "/api/v1/auth/login", body: ["username": username, "password": password])
+        let data = try await request("POST", "/api/v1/auth/login", jsonBody: ["username": username, "password": password])
         return try Self.decoder.decode(LoginResult.self, from: data)
+    }
+
+    func oidcProviders() async throws -> [OIDCProviderInfo] {
+        try Self.decoder.decode([OIDCProviderInfo].self, from: try await request("GET", "/api/v1/auth/oidc/providers"))
     }
 
     func drives() async throws -> [Drive] {
@@ -92,6 +145,34 @@ struct API {
 
     func me() async throws -> LoginResult.U {
         try Self.decoder.decode(LoginResult.U.self, from: try await request("GET", "/api/v1/me"))
+    }
+
+    func createDrive(
+        name: String,
+        capacityBytes: Int64,
+        filesystem: String,
+        partitionScheme: String,
+        label: String,
+        profile: String,
+        writeThrough: Bool
+    ) async throws {
+        _ = try await request("POST", "/api/v1/drives", jsonBody: [
+            "name": name,
+            "capacity_bytes": capacityBytes,
+            "filesystem": filesystem,
+            "partition_scheme": partitionScheme,
+            "label": label,
+            "profile": profile,
+            "write_through": writeThrough,
+        ])
+    }
+
+    func triggerSync(driveID: String) async throws {
+        _ = try await request("POST", "/api/v1/drives/\(driveID)/sync")
+    }
+
+    func downloadDiagnostics() async throws -> Data {
+        try await request("GET", "/api/v1/system/diagnostics", timeout: 60)
     }
 }
 
@@ -121,4 +202,9 @@ enum ServerAddress {
 func formatBytes(_ n: Int64?) -> String {
     guard let n else { return "—" }
     return ByteCountFormatter.string(fromByteCount: n, countStyle: .binary)
+}
+
+func formatUIntBytes(_ n: UInt64?) -> String {
+    guard let n else { return "—" }
+    return ByteCountFormatter.string(fromByteCount: Int64(min(n, UInt64(Int64.max))), countStyle: .binary)
 }

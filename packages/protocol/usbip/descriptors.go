@@ -21,6 +21,7 @@ type DeviceIdentity struct {
 	SCSIProduct  string // 16 ASCII chars
 	SCSIRevision string // 4 ASCII chars
 	Removable    bool
+	WriteThrough bool   // When true, clears SCSI WCE and fsyncs on every write before CSW GOOD
 	MaxPowerMA   uint16 // e.g. 200 mA
 }
 

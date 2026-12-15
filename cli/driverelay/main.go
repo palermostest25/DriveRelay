@@ -73,8 +73,8 @@ const usage = `usage: driverelay <command>
 
   login -server URL -user NAME       sign in (password from $DRIVERELAY_PASSWORD or prompt)
   drives                             list drives you can access
-  connect <drive> [-usbip-cmd CMD]   attach a drive as a USB device on this computer; Ctrl-C to disconnect
-  create-drive -name N -size-gb G    (admin) create a virtual USB drive
+  connect <drive> [-readonly] [-usbip-cmd CMD]  attach a drive as a USB device; Ctrl-C to disconnect
+  create-drive -name N -size-gb G [-fs fat32|exfat|raw] [-scheme mbr|gpt|none]  (admin) create a virtual USB drive
   snapshot <drive>                   (admin) take a consistent snapshot
   check <drive>                      (admin) structural filesystem check
   recover <drive>                    (admin) clear a fenced lease after an interrupted session
@@ -124,10 +124,16 @@ func main() {
 		fs := flag.NewFlagSet("create-drive", flag.ExitOnError)
 		name := fs.String("name", "", "drive name")
 		gb := fs.Int64("size-gb", 8, "capacity in GiB")
+		fsType := fs.String("fs", "fat32", "filesystem: fat32, exfat, or raw")
+		scheme := fs.String("scheme", "", "partition scheme: mbr, gpt, or none (default auto)")
 		label := fs.String("label", "", "volume label (max 11 chars)")
 		profile := fs.String("profile", "dj", "dj or generic")
+		wt := fs.Bool("write-through", false, "sync every SCSI write durably (WCE=0)")
 		fs.Parse(args)
-		raw(ctx, c, "POST", "/api/v1/drives", map[string]any{"name": *name, "capacity_bytes": *gb << 30, "label": *label, "profile": *profile})
+		raw(ctx, c, "POST", "/api/v1/drives", map[string]any{
+			"name": *name, "capacity_bytes": *gb << 30, "filesystem": *fsType,
+			"partition_scheme": *scheme, "label": *label, "profile": *profile, "write_through": *wt,
+		})
 	case "snapshot", "check", "recover":
 		if len(args) != 1 {
 			die("usage: driverelay %s <drive>", cmd)
@@ -263,26 +269,31 @@ func cmdConnect(ctx context.Context, c *client.Client, cfg *config, args []strin
 	fs := flag.NewFlagSet("connect", flag.ExitOnError)
 	usbipCmd := fs.String("usbip-cmd", "", "override the local USB/IP client command; {port} and {busid} are substituted")
 	noAttach := fs.Bool("no-attach", false, "only open the authenticated tunnel; print the port and wait (run your USB/IP client yourself)")
+	readOnly := fs.Bool("readonly", false, "attach as a hardware write-protected USB drive (SCSI WP=1)")
 	jsonOut := fs.Bool("json", false, "emit one JSON event per line (for GUI front-ends)")
 	fs.Parse(reorder(args))
 	ev := events{json: *jsonOut}
 	if fs.NArg() != 1 {
-		die("usage: driverelay connect <drive> [-usbip-cmd CMD] [-no-attach] [-json]")
+		die("usage: driverelay connect <drive> [-readonly] [-usbip-cmd CMD] [-no-attach] [-json]")
 	}
-	if code := runConnect(ctx, c, cfg, ev, fs.Arg(0), *usbipCmd, *noAttach); code != 0 {
+	if code := runConnect(ctx, c, cfg, ev, fs.Arg(0), *usbipCmd, *noAttach, *readOnly); code != 0 {
 		os.Exit(code)
 	}
 }
 
 // runConnect returns a process exit code. It never calls os.Exit itself, so the deferred lease
 // release always runs once the lease has been taken.
-func runConnect(ctx context.Context, c *client.Client, cfg *config, ev events, driveRef, usbipCmd string, noAttach bool) int {
+func runConnect(ctx context.Context, c *client.Client, cfg *config, ev events, driveRef, usbipCmd string, noAttach, readOnly bool) int {
 	d, err := c.FindDrive(ctx, driveRef)
 	if err != nil {
 		ev.emit("error", "error: "+err.Error(), map[string]any{"error": err.Error(), "stage": "find"})
 		return 1
 	}
-	att, err := c.Attach(ctx, d.ID, cfg.ClientID)
+	mode := "write"
+	if readOnly {
+		mode = "read"
+	}
+	att, err := c.AttachWithMode(ctx, d.ID, cfg.ClientID, mode)
 	if err != nil {
 		ev.emit("error", "error: "+err.Error(), map[string]any{"error": err.Error(), "stage": "attach"})
 		return 1
@@ -356,8 +367,8 @@ func runConnect(ctx context.Context, c *client.Client, cfg *config, ev events, d
 	}()
 
 	port := br.Port()
-	ev.emit("attached", fmt.Sprintf("connected to %q (epoch %d); authenticated tunnel on 127.0.0.1:%d", d.Name, att.Session.Epoch, port),
-		map[string]any{"drive": d.Name, "drive_id": d.ID, "serial": d.USBSerial, "epoch": att.Session.Epoch, "port": port, "resumed": att.Session.Resumed})
+	ev.emit("attached", fmt.Sprintf("connected to %q (epoch %d, %s); authenticated tunnel on 127.0.0.1:%d", d.Name, att.Session.Epoch, mode, port),
+		map[string]any{"drive": d.Name, "drive_id": d.ID, "serial": d.USBSerial, "epoch": att.Session.Epoch, "mode": mode, "port": port, "resumed": att.Session.Resumed})
 
 	// macOS usbip-macos stays running for the life of the attachment (exit == detached);
 	// Linux `usbip attach` exits after handing the connection to the kernel.
@@ -441,11 +452,16 @@ func runConnect(ctx context.Context, c *client.Client, cfg *config, ev events, d
 
 // reorder lets flags appear after the positional drive argument.
 func reorder(args []string) []string {
+	boolFlags := map[string]bool{
+		"-no-attach": true, "--no-attach": true,
+		"-json": true, "--json": true,
+		"-readonly": true, "--readonly": true,
+	}
 	var flags, pos []string
 	for i := 0; i < len(args); i++ {
 		if strings.HasPrefix(args[i], "-") {
 			flags = append(flags, args[i])
-			if !strings.Contains(args[i], "=") && args[i] != "-no-attach" && i+1 < len(args) {
+			if !strings.Contains(args[i], "=") && !boolFlags[args[i]] && i+1 < len(args) {
 				i++
 				flags = append(flags, args[i])
 			}

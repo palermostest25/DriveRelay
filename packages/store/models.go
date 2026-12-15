@@ -195,8 +195,10 @@ type Drive struct {
 	Name            string `json:"name"`
 	CapacityBytes   int64  `json:"capacity_bytes"`
 	Filesystem      string `json:"filesystem"`
+	PartitionScheme string `json:"partition_scheme"`
 	Label           string `json:"label"`
 	Profile         string `json:"profile"`
+	WriteThrough    bool   `json:"write_through"`
 	USBSerial       string `json:"usb_serial"`
 	USBVendorID     uint16 `json:"usb_vendor_id"`
 	USBProductID    uint16 `json:"usb_product_id"`
@@ -209,29 +211,33 @@ type Drive struct {
 	ArchivedAt      *int64 `json:"archived_at,omitempty"`
 }
 
-const driveCols = `id,name,capacity_bytes,filesystem,label,profile,usb_serial,usb_vendor_id,usb_product_id,usb_manufacturer,usb_product,image_path,epoch,needs_check,created_at,archived_at`
+const driveCols = `id,name,capacity_bytes,filesystem,partition_scheme,label,profile,write_through,usb_serial,usb_vendor_id,usb_product_id,usb_manufacturer,usb_product,image_path,epoch,needs_check,created_at,archived_at`
 
 func scanDrive(r interface{ Scan(...any) error }) (*Drive, error) {
 	d := &Drive{}
-	var nc int
+	var nc, wt int
 	var arch sql.NullInt64
-	err := r.Scan(&d.ID, &d.Name, &d.CapacityBytes, &d.Filesystem, &d.Label, &d.Profile, &d.USBSerial, &d.USBVendorID, &d.USBProductID,
+	err := r.Scan(&d.ID, &d.Name, &d.CapacityBytes, &d.Filesystem, &d.PartitionScheme, &d.Label, &d.Profile, &wt, &d.USBSerial, &d.USBVendorID, &d.USBProductID,
 		&d.USBManufacturer, &d.USBProduct, &d.ImagePath, &d.Epoch, &nc, &d.CreatedAt, &arch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	} else if err != nil {
 		return nil, err
 	}
+	d.WriteThrough = wt != 0
 	d.NeedsCheck = nc != 0
 	d.ArchivedAt = nullp(arch)
 	return d, nil
 }
 
 func (db *DB) CreateDrive(ctx context.Context, d *Drive) error {
+	if d.PartitionScheme == "" {
+		d.PartitionScheme = "mbr"
+	}
 	d.CreatedAt = time.Now().Unix()
 	return db.Tx(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO drives(`+driveCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			d.ID, d.Name, d.CapacityBytes, d.Filesystem, d.Label, d.Profile, d.USBSerial, d.USBVendorID, d.USBProductID,
+		_, err := tx.ExecContext(ctx, `INSERT INTO drives(`+driveCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			d.ID, d.Name, d.CapacityBytes, d.Filesystem, d.PartitionScheme, d.Label, d.Profile, b2i(d.WriteThrough), d.USBSerial, d.USBVendorID, d.USBProductID,
 			d.USBManufacturer, d.USBProduct, d.ImagePath, 0, 0, d.CreatedAt, nil)
 		if IsUnique(err) {
 			return ErrConflict
@@ -298,6 +304,45 @@ func (db *DB) SetArchived(ctx context.Context, id string, archived bool) error {
 
 func (db *DB) SetNeedsCheck(ctx context.Context, id string, v bool) error {
 	_, err := db.ExecContext(ctx, `UPDATE drives SET needs_check=? WHERE id=?`, b2i(v), id)
+	return err
+}
+
+func (db *DB) UpdateDriveFormat(ctx context.Context, id, filesystem, scheme, label string) error {
+	_, err := db.ExecContext(ctx, `UPDATE drives SET filesystem=?, partition_scheme=?, label=? WHERE id=?`, filesystem, scheme, label, id)
+	return err
+}
+
+func (db *DB) UpdateDriveOptions(ctx context.Context, id string, writeThrough *bool, vendorID, productID *uint16, manufacturer, product *string) error {
+	if writeThrough != nil {
+		if _, err := db.ExecContext(ctx, `UPDATE drives SET write_through=? WHERE id=?`, b2i(*writeThrough), id); err != nil {
+			return err
+		}
+	}
+	if vendorID != nil {
+		if _, err := db.ExecContext(ctx, `UPDATE drives SET usb_vendor_id=? WHERE id=?`, *vendorID, id); err != nil {
+			return err
+		}
+	}
+	if productID != nil {
+		if _, err := db.ExecContext(ctx, `UPDATE drives SET usb_product_id=? WHERE id=?`, *productID, id); err != nil {
+			return err
+		}
+	}
+	if manufacturer != nil {
+		if _, err := db.ExecContext(ctx, `UPDATE drives SET usb_manufacturer=? WHERE id=?`, *manufacturer, id); err != nil {
+			return err
+		}
+	}
+	if product != nil {
+		if _, err := db.ExecContext(ctx, `UPDATE drives SET usb_product=? WHERE id=?`, *product, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (db *DB) DeleteSnapshot(ctx context.Context, id string) error {
+	_, err := db.ExecContext(ctx, `DELETE FROM snapshots WHERE id=?`, id)
 	return err
 }
 

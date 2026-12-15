@@ -80,12 +80,64 @@ final class DriveRelayTests: XCTestCase {
         XCTAssertFalse(drive.canConnect)
     }
 
-    func testReadOnlyDriveCannotConnect() throws {
+    func testReadOnlyDriveCannotConnectWritableButCanConnectReadOnly() throws {
         let json = """
-        {"id":"a","name":"x","capacity_bytes":1,"filesystem":"fat32","usb_serial":"S","access":"read","needs_check":false,"lease":{"state":"free"}}
+        {"id":"a","name":"x","capacity_bytes":1,"filesystem":"exfat","partition_scheme":"gpt","write_through":true,"usb_serial":"S","access":"read","needs_check":false,"lease":{"state":"free"}}
         """.data(using: .utf8)!
         let d = JSONDecoder(); d.keyDecodingStrategy = .convertFromSnakeCase
-        XCTAssertFalse(try d.decode(Drive.self, from: json).canConnect)
+        let drive = try d.decode(Drive.self, from: json)
+        XCTAssertFalse(drive.canConnect)
+        XCTAssertTrue(drive.canConnectReadOnly)
+        XCTAssertEqual(drive.schemeLabel, "GPT")
+        XCTAssertEqual(drive.writeThrough, true)
+    }
+
+    func testReplicatorSafetyFilterRejectsInternalAndVirtualDisks() {
+        let virtSerials: Set<String> = ["DR1234567890ABCD"]
+        let externalWhole: [String: Any] = ["Internal": false, "VirtualOrPhysical": "Physical", "MediaName": "SanDisk Extreme Pro"]
+        let goodPart: [String: Any] = ["Internal": false, "WritableVolume": true, "ReadOnly": false, "MountPoint": "/Volumes/GIG_USB"]
+        XCTAssertTrue(Replicator.isSafePhysicalTarget(diskInfo: goodPart, wholeDiskInfo: externalWhole, usbSerial: "SANDISK99", virtualSerials: virtSerials))
+
+        // Must reject DriveRelay's own virtual USB drive by serial or name.
+        XCTAssertFalse(Replicator.isSafePhysicalTarget(diskInfo: goodPart, wholeDiskInfo: externalWhole, usbSerial: "dr1234567890abcd", virtualSerials: virtSerials))
+        let virtualNameWhole: [String: Any] = ["Internal": false, "VirtualOrPhysical": "Physical", "MediaName": "DriveRelay Virtual Flash Drive"]
+        XCTAssertFalse(Replicator.isSafePhysicalTarget(diskInfo: goodPart, wholeDiskInfo: virtualNameWhole, usbSerial: "OTHER", virtualSerials: virtSerials))
+
+        // Must reject internal system disks and root mount.
+        let internalWhole: [String: Any] = ["Internal": true, "VirtualOrPhysical": "Physical", "MediaName": "APPLE SSD"]
+        let rootPart: [String: Any] = ["Internal": true, "WritableVolume": true, "MountPoint": "/"]
+        XCTAssertFalse(Replicator.isSafePhysicalTarget(diskInfo: rootPart, wholeDiskInfo: internalWhole, usbSerial: nil, virtualSerials: virtSerials))
+        let roPart: [String: Any] = ["Internal": false, "WritableVolume": false, "ReadOnly": true, "MountPoint": "/Volumes/RO_STICK"]
+        XCTAssertFalse(Replicator.isSafePhysicalTarget(diskInfo: roPart, wholeDiskInfo: externalWhole, usbSerial: "SANDISK99", virtualSerials: virtSerials))
+    }
+
+    func testReplicatorIncrementalVerifiedSyncAndMirror() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("driverelay-repl-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let src = root.appendingPathComponent("src")
+        let dst = root.appendingPathComponent("dst")
+        try FileManager.default.createDirectory(at: src.appendingPathComponent("PIONEER/rekordbox"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dst, withIntermediateDirectories: true)
+
+        try Data("export-pdb-bytes".utf8).write(to: src.appendingPathComponent("PIONEER/rekordbox/export.pdb"))
+        try Data("hidden-meta".utf8).write(to: src.appendingPathComponent(".rekordbox_meta"))
+        try Data("extra-on-dst".utf8).write(to: dst.appendingPathComponent("old-track.mp3"))
+
+        // Pass 1: initial copy with SHA-256 verification (preserving extra file when deleteExtra == false).
+        let s1 = try Replicator.sync(source: src, destination: dst, deleteExtra: false, verifyChecksums: true, isCancelled: { false }, onProgress: { _ in })
+        XCTAssertEqual(s1.filesCopied, 2)
+        XCTAssertEqual(s1.filesSkipped, 0)
+        XCTAssertEqual(s1.filesDeleted, 0)
+        XCTAssertEqual(try Data(contentsOf: dst.appendingPathComponent("PIONEER/rekordbox/export.pdb")), Data("export-pdb-bytes".utf8))
+        XCTAssertEqual(try Data(contentsOf: dst.appendingPathComponent(".rekordbox_meta")), Data("hidden-meta".utf8))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: dst.appendingPathComponent("old-track.mp3").path))
+
+        // Pass 2: incremental mirror skips unchanged files and removes extra file.
+        let s2 = try Replicator.sync(source: src, destination: dst, deleteExtra: true, verifyChecksums: true, isCancelled: { false }, onProgress: { _ in })
+        XCTAssertEqual(s2.filesCopied, 0)
+        XCTAssertEqual(s2.filesSkipped, 2)
+        XCTAssertEqual(s2.filesDeleted, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: dst.appendingPathComponent("old-track.mp3").path))
     }
 
     func testOwnActiveLeaseCanReconnect() throws {

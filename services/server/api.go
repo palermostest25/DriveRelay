@@ -42,6 +42,9 @@ func (a *App) Handler() http.Handler {
 		writeJSON(w, 200, map[string]string{"status": "ok"})
 	})
 	mux.HandleFunc("POST /api/v1/auth/login", a.login)
+	mux.HandleFunc("GET /api/v1/auth/oidc/providers", a.listOIDCProvidersPublic)
+	mux.HandleFunc("GET /api/v1/auth/oidc/{id}/start", a.oidcStart)
+	mux.HandleFunc("GET /api/v1/auth/oidc/{id}/callback", a.oidcCallback)
 	mux.Handle("GET /api/v1/me", auth(a.me))
 	mux.Handle("PUT /api/v1/me/password", auth(a.changePassword))
 	mux.Handle("GET /api/v1/tokens", auth(a.listTokens))
@@ -50,9 +53,13 @@ func (a *App) Handler() http.Handler {
 
 	mux.Handle("GET /api/v1/users", admin(a.listUsers))
 	mux.Handle("POST /api/v1/users", admin(a.createUser))
+	mux.Handle("GET /api/v1/oidc-providers", admin(a.listOIDCProvidersAdmin))
+	mux.Handle("POST /api/v1/oidc-providers", admin(a.createOIDCProvider))
+	mux.Handle("DELETE /api/v1/oidc-providers/{id}", admin(a.deleteOIDCProvider))
 
 	mux.Handle("GET /api/v1/drives", auth(a.listDrives))
 	mux.Handle("POST /api/v1/drives", admin(a.createDrive))
+	mux.Handle("POST /api/v1/drives/import", admin(a.importDrive))
 	mux.Handle("GET /api/v1/drives/{id}", auth(a.getDrive))
 	mux.Handle("PATCH /api/v1/drives/{id}", admin(a.patchDrive))
 	mux.Handle("PUT /api/v1/drives/{id}/permissions/{user}", admin(a.setPerm))
@@ -67,6 +74,26 @@ func (a *App) Handler() http.Handler {
 	mux.Handle("POST /api/v1/drives/{id}/snapshots", admin(a.createSnapshot))
 	mux.Handle("POST /api/v1/drives/{id}/snapshots/{sid}/restore", admin(a.restoreSnapshot))
 	mux.Handle("GET /api/v1/drives/{id}/image", admin(a.downloadImage))
+	mux.Handle("GET /api/v1/drives/{id}/files", auth(a.browseDriveFiles))
+	mux.Handle("GET /api/v1/drives/{id}/files/download", auth(a.downloadDriveFile))
+	mux.Handle("GET /api/v1/drives/{id}/sync-policy", auth(a.getSyncPolicy))
+	mux.Handle("PUT /api/v1/drives/{id}/sync-policy", admin(a.putSyncPolicy))
+	mux.Handle("DELETE /api/v1/drives/{id}/sync-policy", admin(a.deleteSyncPolicy))
+	mux.Handle("POST /api/v1/drives/{id}/sync", admin(a.triggerSync))
+	mux.Handle("POST /api/v1/drives/{id}/cloud-restore", admin(a.cloudRestore))
+
+	mux.Handle("GET /api/v1/providers/catalog", admin(a.providerCatalog))
+	mux.Handle("GET /api/v1/providers", admin(a.listProviders))
+	mux.Handle("POST /api/v1/providers", admin(a.createProvider))
+	mux.Handle("POST /api/v1/providers/{id}/test", admin(a.testProvider))
+	mux.Handle("DELETE /api/v1/providers/{id}", admin(a.deleteProvider))
+	mux.Handle("GET /api/v1/sync-jobs", auth(a.listSyncJobs))
+
+	mux.Handle("GET /api/v1/webhooks", admin(a.listWebhooks))
+	mux.Handle("POST /api/v1/webhooks", admin(a.createWebhook))
+	mux.Handle("DELETE /api/v1/webhooks/{id}", admin(a.deleteWebhook))
+	mux.Handle("POST /api/v1/webhooks/{id}/test", admin(a.testWebhook))
+	mux.Handle("GET /api/v1/webhooks/{id}/deliveries", admin(a.listWebhookDeliveries))
 
 	mux.Handle("POST /api/v1/sessions/{id}/heartbeat", auth(a.heartbeat))
 	mux.Handle("POST /api/v1/sessions/{id}/release", auth(a.release))
@@ -75,6 +102,7 @@ func (a *App) Handler() http.Handler {
 	mux.Handle("GET /api/v1/events/stream", auth(a.streamEvents))
 	mux.Handle("GET /api/v1/system", admin(a.system))
 	mux.Handle("GET /api/v1/system/updates", admin(a.systemUpdates))
+	mux.Handle("GET /api/v1/system/diagnostics", admin(a.diagnosticsBundle))
 	mux.Handle("GET /metrics", admin(a.metrics))
 
 	sub, _ := fs.Sub(webFS, "web")
@@ -377,11 +405,13 @@ func (a *App) createUser(w http.ResponseWriter, r *http.Request) {
 
 type driveView struct {
 	*store.Drive
-	Access    string       `json:"access"`
-	Lease     *lease.Lease `json:"lease"`
-	UsedBytes *int64       `json:"used_bytes,omitempty"`
-	Inspect   any          `json:"inspect,omitempty"`
-	Live      any          `json:"live,omitempty"`
+	Access     string            `json:"access"`
+	Lease      *lease.Lease      `json:"lease"`
+	UsedBytes  *int64            `json:"used_bytes,omitempty"`
+	Inspect    any               `json:"inspect,omitempty"`
+	Live       any               `json:"live,omitempty"`
+	SyncPolicy *store.SyncPolicy `json:"sync_policy,omitempty"`
+	LastSync   *store.SyncJob    `json:"last_sync,omitempty"`
 }
 
 func (a *App) view(r *http.Request, d *store.Drive, acc string, detail bool) driveView {
@@ -396,10 +426,16 @@ func (a *App) view(r *http.Request, d *store.Drive, acc string, detail bool) dri
 	if lv := a.live(d.ID); lv != nil {
 		s := &lv.dev.Stats
 		v.Live = map[string]any{
-			"attached": lv.attached(), "session": lv.sessionID, "epoch": lv.epoch,
+			"attached": lv.attached(), "session": lv.sessionID, "epoch": lv.epoch, "read_only": lv.readOnly,
 			"read_bytes": s.ReadBytes.Load(), "write_bytes": s.WriteBytes.Load(),
 			"scsi_commands": s.SCSICommands.Load(), "scsi_errors": s.SCSIErrors.Load(), "sync_ops": s.SyncOps.Load(),
 		}
+	}
+	if pol, err := a.db.SyncPolicy(r.Context(), d.ID); err == nil {
+		v.SyncPolicy = pol
+	}
+	if jobs, err := a.db.ListSyncJobs(r.Context(), d.ID, 1); err == nil && len(jobs) > 0 {
+		v.LastSync = jobs[0]
 	}
 	return v
 }
@@ -442,17 +478,45 @@ func (a *App) createDrive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) patchDrive(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Name string }
+	var req struct {
+		Name            *string `json:"name"`
+		WriteThrough    *bool   `json:"write_through"`
+		USBVendorID     *uint16 `json:"usb_vendor_id"`
+		USBProductID    *uint16 `json:"usb_product_id"`
+		USBManufacturer *string `json:"usb_manufacturer"`
+		USBProduct      *string `json:"usb_product"`
+	}
 	if err := decode(r, &req); err != nil {
 		a.fail(w, err)
 		return
 	}
-	if strings.TrimSpace(req.Name) == "" {
-		writeErr(w, 400, "name is required")
+	id := r.PathValue("id")
+	if _, err := a.db.Drive(r.Context(), id); err != nil {
+		a.fail(w, err)
 		return
 	}
-	if err := a.db.RenameDrive(r.Context(), r.PathValue("id"), strings.TrimSpace(req.Name)); err != nil {
-		a.fail(w, err)
+	changed := false
+	if req.Name != nil {
+		n := strings.TrimSpace(*req.Name)
+		if n == "" || len(n) > 64 {
+			writeErr(w, 400, "name must be 1..64 characters")
+			return
+		}
+		if err := a.db.RenameDrive(r.Context(), id, n); err != nil {
+			a.fail(w, err)
+			return
+		}
+		changed = true
+	}
+	if req.WriteThrough != nil || req.USBVendorID != nil || req.USBProductID != nil || req.USBManufacturer != nil || req.USBProduct != nil {
+		if err := a.db.UpdateDriveOptions(r.Context(), id, req.WriteThrough, req.USBVendorID, req.USBProductID, req.USBManufacturer, req.USBProduct); err != nil {
+			a.fail(w, err)
+			return
+		}
+		changed = true
+	}
+	if !changed {
+		writeErr(w, 400, "no supported fields provided")
 		return
 	}
 	w.WriteHeader(204)
@@ -486,6 +550,7 @@ func (a *App) setPerm(w http.ResponseWriter, r *http.Request) {
 func (a *App) attach(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ClientID string `json:"client_id"`
+		Mode     string `json:"mode"` // "write" (default) or "read"
 	}
 	if err := decode(r, &req); err != nil {
 		a.fail(w, err)
@@ -498,7 +563,7 @@ func (a *App) attach(w http.ResponseWriter, r *http.Request) {
 	if _, _, ok := a.driveFor(w, r); !ok {
 		return
 	}
-	s, err := a.Attach(r.Context(), user(r), r.PathValue("id"), req.ClientID)
+	s, err := a.Attach(r.Context(), user(r), r.PathValue("id"), req.ClientID, req.Mode)
 	if err != nil {
 		a.fail(w, err)
 		return
@@ -553,12 +618,17 @@ func (a *App) cloneDrive(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) formatDrive(w http.ResponseWriter, r *http.Request) {
-	var req struct{ Confirm string }
+	var req struct {
+		Confirm         string `json:"confirm"`
+		Filesystem      string `json:"filesystem"`
+		PartitionScheme string `json:"partition_scheme"`
+		Label           string `json:"label"`
+	}
 	if err := decode(r, &req); err != nil {
 		a.fail(w, err)
 		return
 	}
-	if err := a.Format(r.Context(), user(r).ID, r.PathValue("id"), req.Confirm); err != nil {
+	if err := a.Format(r.Context(), user(r).ID, r.PathValue("id"), req.Confirm, req.Filesystem, req.PartitionScheme, req.Label); err != nil {
 		a.fail(w, err)
 		return
 	}

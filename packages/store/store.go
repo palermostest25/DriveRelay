@@ -124,6 +124,87 @@ var migrations = []string{
 		data TEXT NOT NULL DEFAULT '{}'
 	);
 	CREATE INDEX events_ts ON events(ts);`,
+	`ALTER TABLE drives ADD COLUMN partition_scheme TEXT NOT NULL DEFAULT 'mbr';
+	ALTER TABLE drives ADD COLUMN write_through INTEGER NOT NULL DEFAULT 0;
+	CREATE TABLE storage_providers (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+		kind TEXT NOT NULL,
+		config_enc TEXT NOT NULL,
+		created_at INTEGER NOT NULL,
+		updated_at INTEGER NOT NULL,
+		last_tested_at INTEGER,
+		last_error TEXT NOT NULL DEFAULT ''
+	);
+	CREATE TABLE sync_policies (
+		drive_id TEXT PRIMARY KEY REFERENCES drives(id) ON DELETE CASCADE,
+		provider_id TEXT NOT NULL REFERENCES storage_providers(id) ON DELETE CASCADE,
+		mode TEXT NOT NULL CHECK (mode IN ('image_incremental','files_sync')),
+		prefix TEXT NOT NULL DEFAULT '',
+		sync_on_eject INTEGER NOT NULL DEFAULT 1,
+		interval_minutes INTEGER NOT NULL DEFAULT 0,
+		keep_snapshots INTEGER NOT NULL DEFAULT 10,
+		enabled INTEGER NOT NULL DEFAULT 1,
+		last_synced_at INTEGER,
+		updated_at INTEGER NOT NULL
+	);
+	CREATE TABLE sync_jobs (
+		id TEXT PRIMARY KEY,
+		drive_id TEXT NOT NULL REFERENCES drives(id) ON DELETE CASCADE,
+		provider_id TEXT NOT NULL REFERENCES storage_providers(id) ON DELETE CASCADE,
+		mode TEXT NOT NULL,
+		state TEXT NOT NULL CHECK (state IN ('queued','running','succeeded','failed')),
+		trigger TEXT NOT NULL,
+		bytes_total INTEGER NOT NULL DEFAULT 0,
+		bytes_uploaded INTEGER NOT NULL DEFAULT 0,
+		files_total INTEGER NOT NULL DEFAULT 0,
+		files_uploaded INTEGER NOT NULL DEFAULT 0,
+		manifest_key TEXT NOT NULL DEFAULT '',
+		error TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL,
+		started_at INTEGER,
+		finished_at INTEGER
+	);
+	CREATE INDEX sync_jobs_drive ON sync_jobs(drive_id, created_at DESC);
+	CREATE TABLE webhooks (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		url TEXT NOT NULL,
+		secret_enc TEXT NOT NULL DEFAULT '',
+		events TEXT NOT NULL DEFAULT '*',
+		enabled INTEGER NOT NULL DEFAULT 1,
+		created_at INTEGER NOT NULL
+	);
+	CREATE TABLE webhook_deliveries (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		webhook_id TEXT NOT NULL REFERENCES webhooks(id) ON DELETE CASCADE,
+		event_type TEXT NOT NULL,
+		status_code INTEGER NOT NULL DEFAULT 0,
+		error TEXT NOT NULL DEFAULT '',
+		attempt INTEGER NOT NULL DEFAULT 1,
+		created_at INTEGER NOT NULL
+	);
+	CREATE INDEX webhook_deliveries_wh ON webhook_deliveries(webhook_id, created_at DESC);
+	CREATE TABLE oidc_providers (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+		issuer_url TEXT NOT NULL,
+		client_id TEXT NOT NULL,
+		client_secret_enc TEXT NOT NULL DEFAULT '',
+		scopes TEXT NOT NULL DEFAULT 'openid profile email',
+		auto_provision INTEGER NOT NULL DEFAULT 1,
+		default_role TEXT NOT NULL DEFAULT 'user' CHECK (default_role IN ('admin','user')),
+		enabled INTEGER NOT NULL DEFAULT 1,
+		created_at INTEGER NOT NULL
+	);
+	CREATE TABLE user_identities (
+		provider_id TEXT NOT NULL REFERENCES oidc_providers(id) ON DELETE CASCADE,
+		subject TEXT NOT NULL,
+		user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+		email TEXT NOT NULL DEFAULT '',
+		created_at INTEGER NOT NULL,
+		PRIMARY KEY (provider_id, subject)
+	);`,
 }
 
 func (db *DB) migrate(ctx context.Context) error {

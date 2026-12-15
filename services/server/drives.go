@@ -17,10 +17,17 @@ import (
 )
 
 type CreateDriveReq struct {
-	Name          string `json:"name"`
-	CapacityBytes int64  `json:"capacity_bytes"`
-	Label         string `json:"label"`
-	Profile       string `json:"profile"` // "dj" (default compatibility profile) or "generic"
+	Name            string `json:"name"`
+	CapacityBytes   int64  `json:"capacity_bytes"`
+	Filesystem      string `json:"filesystem"`       // "fat32" (default), "exfat", "raw"
+	PartitionScheme string `json:"partition_scheme"` // "mbr" (default), "gpt", "none"
+	Label           string `json:"label"`
+	Profile         string `json:"profile"` // "dj" (default compatibility profile) or "generic"
+	WriteThrough    bool   `json:"write_through"`
+	USBVendorID     uint16 `json:"usb_vendor_id"`
+	USBProductID    uint16 `json:"usb_product_id"`
+	USBManufacturer string `json:"usb_manufacturer"`
+	USBProduct      string `json:"usb_product"`
 }
 
 var ErrInvalid = errors.New("invalid request")
@@ -56,14 +63,35 @@ func (a *App) CreateDrive(ctx context.Context, userID string, r CreateDriveReq) 
 	if r.Name == "" || len(r.Name) > 64 {
 		return nil, nil, invalid("name is required (max 64 characters)")
 	}
-	if err := driveops.ValidateCapacity(r.CapacityBytes); err != nil {
-		return nil, nil, invalid("%v", err)
-	}
 	if r.Profile == "" {
 		r.Profile = "dj"
 	}
 	if r.Profile != "dj" && r.Profile != "generic" {
 		return nil, nil, invalid("profile must be dj or generic")
+	}
+	fsType := strings.ToLower(strings.TrimSpace(r.Filesystem))
+	if fsType == "" {
+		fsType = diskimage.FSFAT32
+	}
+	if fsType != diskimage.FSFAT32 && fsType != diskimage.FSExFAT && fsType != diskimage.FSRaw {
+		return nil, nil, invalid("filesystem must be fat32, exfat, or raw")
+	}
+	scheme := strings.ToLower(strings.TrimSpace(r.PartitionScheme))
+	if scheme == "" {
+		if fsType == diskimage.FSExFAT && r.CapacityBytes > driveops.MaxCapacity {
+			scheme = diskimage.SchemeGPT
+		} else {
+			scheme = diskimage.SchemeMBR
+		}
+	}
+	if scheme != diskimage.SchemeMBR && scheme != diskimage.SchemeGPT && scheme != diskimage.SchemeNone {
+		return nil, nil, invalid("partition_scheme must be mbr, gpt, or none")
+	}
+	if scheme == diskimage.SchemeNone && fsType != diskimage.FSRaw {
+		return nil, nil, invalid("partition_scheme 'none' requires filesystem 'raw'")
+	}
+	if err := driveops.ValidateCapacityForScheme(r.CapacityBytes, scheme, fsType); err != nil {
+		return nil, nil, invalid("%v", err)
 	}
 	label := cleanLabel(r.Label)
 	if label == "" {
@@ -72,19 +100,42 @@ func (a *App) CreateDrive(ctx context.Context, userID string, r CreateDriveReq) 
 	if label == "" {
 		label = "DRIVERELAY"
 	}
+	vid, pid := r.USBVendorID, r.USBProductID
+	if vid == 0 {
+		vid = 0x1209
+	}
+	if pid == 0 {
+		pid = 0x735c
+	}
+	mfg := strings.TrimSpace(r.USBManufacturer)
+	if mfg == "" {
+		mfg = "DriveRelay"
+	}
+	prod := strings.TrimSpace(r.USBProduct)
+	if prod == "" {
+		prod = "Virtual Flash Drive"
+	}
 	serial := randSerial()
 	d := &store.Drive{
-		ID: store.NewID(), Name: r.Name, CapacityBytes: r.CapacityBytes, Filesystem: "fat32", Label: label, Profile: r.Profile,
-		USBSerial: serial, USBVendorID: 0x1209, USBProductID: 0x735c,
-		USBManufacturer: "DriveRelay", USBProduct: "Virtual Flash Drive",
+		ID: store.NewID(), Name: r.Name, CapacityBytes: r.CapacityBytes,
+		Filesystem: fsType, PartitionScheme: scheme, Label: label, Profile: r.Profile,
+		WriteThrough: r.WriteThrough,
+		USBSerial:    serial, USBVendorID: vid, USBProductID: pid,
+		USBManufacturer: mfg, USBProduct: prod,
 	}
 	d.ImagePath = filepath.Join(a.cfg.DataDir, "drives", d.ID+".img")
 	var warnings []string
 	if free, err := driveops.FreeBytes(a.cfg.DataDir); err == nil && r.CapacityBytes > free {
 		warnings = append(warnings, fmt.Sprintf("capacity %d GiB exceeds the %d GiB currently free on the server; the drive is sparse, but writes will fail with I/O errors if the host disk fills", r.CapacityBytes>>30, free>>30))
 	}
+	if r.Profile == "dj" && (scheme != diskimage.SchemeMBR || fsType == diskimage.FSRaw) {
+		warnings = append(warnings, "older Pioneer/AlphaTheta DJ decks expect MBR + FAT32 (or MBR + exFAT on newer models); GPT works in rekordbox/macOS but may not mount on legacy CDJs")
+	}
 	sig, vol := serialSeeds(serial)
-	if err := diskimage.CreateSparseMBRFAT32(d.ImagePath, diskimage.FormatOptions{SizeBytes: r.CapacityBytes, Label: label, VolumeSerial: vol, DiskSig: sig}); err != nil {
+	if err := diskimage.Create(d.ImagePath, diskimage.CreateOptions{
+		SizeBytes: r.CapacityBytes, Filesystem: fsType, PartitionScheme: scheme,
+		Label: label, VolumeSerial: vol, DiskSig: sig,
+	}); err != nil {
 		os.Remove(d.ImagePath)
 		return nil, nil, err
 	}
@@ -95,7 +146,10 @@ func (a *App) CreateDrive(ctx context.Context, userID string, r CreateDriveReq) 
 		}
 		return nil, nil, err
 	}
-	a.emit("drive.created", d.ID, userID, map[string]any{"name": d.Name, "capacity_bytes": d.CapacityBytes})
+	a.emit("drive.created", d.ID, userID, map[string]any{
+		"name": d.Name, "capacity_bytes": d.CapacityBytes,
+		"filesystem": d.Filesystem, "partition_scheme": d.PartitionScheme, "write_through": d.WriteThrough,
+	})
 	return d, warnings, nil
 }
 
@@ -162,28 +216,61 @@ func (a *App) RestoreSnapshot(ctx context.Context, userID, driveID, snapID, conf
 	return err
 }
 
-// Format recreates an empty filesystem (same identity) after an automatic safety snapshot.
-func (a *App) Format(ctx context.Context, userID, driveID, confirm string) error {
+// Format recreates an empty filesystem (same USB identity) after an automatic safety snapshot.
+// Callers may optionally switch filesystem (fat32, exfat, raw), partition_scheme (mbr, gpt, none), or label.
+func (a *App) Format(ctx context.Context, userID, driveID, confirm, filesystem, scheme, label string) error {
+	var finalFS, finalScheme string
 	err := a.exclusive(ctx, driveID, "format", func(d *store.Drive) error {
 		if confirm != d.Name {
 			return invalid("confirmation must equal the drive name %q", d.Name)
+		}
+		fsType := strings.ToLower(strings.TrimSpace(filesystem))
+		if fsType == "" {
+			fsType = d.Filesystem
+		}
+		if fsType != diskimage.FSFAT32 && fsType != diskimage.FSExFAT && fsType != diskimage.FSRaw {
+			return invalid("filesystem must be fat32, exfat, or raw")
+		}
+		sch := strings.ToLower(strings.TrimSpace(scheme))
+		if sch == "" {
+			sch = d.PartitionScheme
+			if sch == "" {
+				sch = diskimage.SchemeMBR
+			}
+		}
+		if sch != diskimage.SchemeMBR && sch != diskimage.SchemeGPT && sch != diskimage.SchemeNone {
+			return invalid("partition_scheme must be mbr, gpt, or none")
+		}
+		if err := driveops.ValidateCapacityForScheme(d.CapacityBytes, sch, fsType); err != nil {
+			return invalid("%v", err)
+		}
+		lbl := cleanLabel(label)
+		if lbl == "" {
+			lbl = d.Label
 		}
 		if _, err := a.snapshotLocked(ctx, d, "automatic: before format"); err != nil {
 			return fmt.Errorf("safety snapshot failed, format aborted: %w", err)
 		}
 		sig, vol := serialSeeds(d.USBSerial)
 		tmp := d.ImagePath + ".new"
-		if err := diskimage.CreateSparseMBRFAT32(tmp, diskimage.FormatOptions{SizeBytes: d.CapacityBytes, Label: d.Label, VolumeSerial: vol, DiskSig: sig}); err != nil {
+		if err := diskimage.Create(tmp, diskimage.CreateOptions{
+			SizeBytes: d.CapacityBytes, Filesystem: fsType, PartitionScheme: sch,
+			Label: lbl, VolumeSerial: vol, DiskSig: sig,
+		}); err != nil {
 			os.Remove(tmp)
 			return err
 		}
 		if err := os.Rename(tmp, d.ImagePath); err != nil {
 			return err
 		}
+		finalFS, finalScheme = fsType, sch
+		if err := a.db.UpdateDriveFormat(ctx, d.ID, fsType, sch, lbl); err != nil {
+			return err
+		}
 		return a.db.SetNeedsCheck(ctx, d.ID, false)
 	})
 	if err == nil {
-		a.emit("drive.formatted", driveID, userID, nil)
+		a.emit("drive.formatted", driveID, userID, map[string]any{"filesystem": finalFS, "partition_scheme": finalScheme})
 	}
 	return err
 }
@@ -197,7 +284,9 @@ func (a *App) Clone(ctx context.Context, userID, driveID, name string) (*store.D
 	var nd *store.Drive
 	err := a.exclusive(ctx, driveID, "clone", func(src *store.Drive) error {
 		nd = &store.Drive{
-			ID: store.NewID(), Name: name, CapacityBytes: src.CapacityBytes, Filesystem: src.Filesystem, Label: src.Label, Profile: src.Profile,
+			ID: store.NewID(), Name: name, CapacityBytes: src.CapacityBytes,
+			Filesystem: src.Filesystem, PartitionScheme: src.PartitionScheme,
+			Label: src.Label, Profile: src.Profile, WriteThrough: src.WriteThrough,
 			USBSerial: randSerial(), USBVendorID: src.USBVendorID, USBProductID: src.USBProductID,
 			USBManufacturer: src.USBManufacturer, USBProduct: src.USBProduct,
 		}

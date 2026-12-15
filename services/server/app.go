@@ -30,6 +30,7 @@ type Config struct {
 	TLSCert    string
 	TLSKey     string
 	AdminPass  string
+	MasterKey  string
 	Version    string
 	UpdateURL  string
 }
@@ -38,9 +39,11 @@ type App struct {
 	cfg        Config
 	log        *slog.Logger
 	db         *store.DB
+	secrets    *store.SecretBox
 	leases     *lease.Manager
 	hub        *Hub
 	tunnel     *Tunnel
+	syncQueue  chan string
 	start      time.Time
 	sweepEvery time.Duration
 
@@ -53,6 +56,9 @@ type App struct {
 	updateMu    sync.Mutex
 	updateCache *UpdateInfo
 	updateAt    time.Time
+
+	oidcMu     sync.Mutex
+	oidcStates map[string]oidcAuthState
 }
 
 type usageEntry struct {
@@ -71,8 +77,21 @@ func NewApp(cfg Config, log *slog.Logger) (*App, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
-	a := &App{cfg: cfg, log: log, db: db, leases: lease.New(db, cfg.LeaseTTL), hub: NewHub(),
-		start: time.Now(), sweepEvery: 5 * time.Second, lives: map[string]*liveDrive{}, usage: map[string]*usageEntry{}}
+	secrets, err := store.OpenSecretBox(filepath.Join(cfg.DataDir, "tls", "master.key"), cfg.MasterKey)
+	if err != nil {
+		db.Close()
+		return nil, fmt.Errorf("open secret box: %w", err)
+	}
+	a := &App{
+		cfg: cfg, log: log, db: db, secrets: secrets,
+		leases: lease.New(db, cfg.LeaseTTL), hub: NewHub(),
+		syncQueue:  make(chan string, 64),
+		start:      time.Now(),
+		sweepEvery: 5 * time.Second,
+		lives:      map[string]*liveDrive{},
+		usage:      map[string]*usageEntry{},
+		oidcStates: map[string]oidcAuthState{},
+	}
 	return a, nil
 }
 
@@ -83,6 +102,7 @@ func (a *App) emit(typ, driveID, userID string, data any) {
 		return
 	}
 	a.hub.Publish(e)
+	a.dispatchWebhooks(e)
 	a.log.Info("event", "type", typ, "drive", driveID, "user", userID, "data", data)
 }
 
@@ -92,6 +112,7 @@ type liveDrive struct {
 	drive     *store.Drive
 	epoch     int64
 	sessionID string
+	readOnly  bool
 	blk       *blockfile.FileBlockDevice
 	dev       *usbip.MassStorageDevice
 
@@ -148,8 +169,8 @@ func (l *liveDrive) kick() {
 	}
 }
 
-func (a *App) openLive(d *store.Drive, epoch int64, sessionID string) (*liveDrive, error) {
-	blk, err := blockfile.Open(d.ImagePath, false)
+func (a *App) openLive(d *store.Drive, epoch int64, sessionID string, readOnly bool) (*liveDrive, error) {
+	blk, err := blockfile.Open(d.ImagePath, readOnly)
 	if err != nil {
 		return nil, fmt.Errorf("open backing image: %w", err)
 	}
@@ -158,10 +179,11 @@ func (a *App) openLive(d *store.Drive, epoch int64, sessionID string) (*liveDriv
 	id.Manufacturer, id.Product = d.USBManufacturer, d.USBProduct
 	id.Speed = usbip.SpeedHigh
 	id.Removable = true
+	id.WriteThrough = d.WriteThrough
 	dev := usbip.NewMassStorageDevice(id, blk, usbip.DeviceCallbacks{
 		OnEject: func() { a.log.Info("host issued SCSI eject", "drive", d.ID) },
 	})
-	lv := &liveDrive{drive: d, epoch: epoch, sessionID: sessionID, blk: blk, dev: dev}
+	lv := &liveDrive{drive: d, epoch: epoch, sessionID: sessionID, readOnly: readOnly, blk: blk, dev: dev}
 	a.mu.Lock()
 	a.lives[d.ID] = lv
 	a.mu.Unlock()
@@ -198,6 +220,7 @@ type Session struct {
 	ID        string `json:"session_id"`
 	DriveID   string `json:"drive_id"`
 	Epoch     int64  `json:"epoch"`
+	Mode      string `json:"mode"`
 	Token     string `json:"session_token,omitempty"`
 	ExpiresAt int64  `json:"lease_expires_at"`
 	Resumed   bool   `json:"resumed"`
@@ -210,7 +233,13 @@ var (
 	ErrBusy      = errors.New("drive is busy")
 )
 
-func (a *App) Attach(ctx context.Context, u *store.User, driveID, clientID string) (*Session, error) {
+func (a *App) Attach(ctx context.Context, u *store.User, driveID, clientID, mode string) (*Session, error) {
+	if mode == "" {
+		mode = "write"
+	}
+	if mode != "write" && mode != "read" {
+		return nil, invalid("mode must be write or read")
+	}
 	d, err := a.db.Drive(ctx, driveID)
 	if err != nil {
 		return nil, err
@@ -218,7 +247,11 @@ func (a *App) Attach(ctx context.Context, u *store.User, driveID, clientID strin
 	if d.ArchivedAt != nil {
 		return nil, ErrArchived
 	}
-	if acc, _ := a.db.DriveAccess(ctx, u, d.ID); acc != "write" {
+	acc, _ := a.db.DriveAccess(ctx, u, d.ID)
+	if mode == "write" && acc != "write" {
+		return nil, ErrForbidden
+	}
+	if mode == "read" && acc != "read" && acc != "write" {
 		return nil, ErrForbidden
 	}
 	g, err := a.leases.Acquire(ctx, d.ID, u.ID, clientID)
@@ -238,12 +271,12 @@ func (a *App) Attach(ctx context.Context, u *store.User, driveID, clientID strin
 		_ = a.leases.Release(ctx, d.ID, g.Epoch, true)
 		return nil, err
 	}
-	if _, err := a.openLive(d, g.Epoch, sid); err != nil {
+	if _, err := a.openLive(d, g.Epoch, sid, mode == "read"); err != nil {
 		_ = a.leases.Release(ctx, d.ID, g.Epoch, true)
 		return nil, err
 	}
-	a.emit("session.attached", d.ID, u.ID, map[string]any{"session": sid, "epoch": g.Epoch, "client": clientID, "resumed": g.Resumed})
-	return &Session{ID: sid, DriveID: d.ID, Epoch: g.Epoch, Token: secret, ExpiresAt: g.ExpiresAt.Unix(), Resumed: g.Resumed}, nil
+	a.emit("session.attached", d.ID, u.ID, map[string]any{"session": sid, "epoch": g.Epoch, "client": clientID, "mode": mode, "resumed": g.Resumed})
+	return &Session{ID: sid, DriveID: d.ID, Epoch: g.Epoch, Mode: mode, Token: secret, ExpiresAt: g.ExpiresAt.Unix(), Resumed: g.Resumed}, nil
 }
 
 type sessionRow struct {
@@ -296,6 +329,7 @@ func (a *App) Release(ctx context.Context, s *sessionRow, clean bool) error {
 	if clean && lv != nil && lv.sessionID == s.ID && lv.attached() {
 		return ErrAttached
 	}
+	wasReadOnly := lv != nil && lv.sessionID == s.ID && lv.readOnly
 	var syncErr error
 	if lv != nil && lv.sessionID == s.ID {
 		syncErr = a.closeLive(s.DriveID)
@@ -314,7 +348,10 @@ func (a *App) Release(ctx context.Context, s *sessionRow, clean bool) error {
 		reason = "emergency"
 	}
 	a.closeSession(ctx, s.ID, reason)
-	a.emit("session.released", s.DriveID, s.UserID, map[string]any{"session": s.ID, "clean": clean})
+	a.emit("session.released", s.DriveID, s.UserID, map[string]any{"session": s.ID, "clean": clean, "read_only": wasReadOnly})
+	if clean && !wasReadOnly {
+		a.maybeQueuePostEjectSync(s.DriveID)
+	}
 	if syncErr != nil {
 		return fmt.Errorf("flush to storage failed, drive fenced: %w", syncErr)
 	}

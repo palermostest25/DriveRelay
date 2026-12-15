@@ -15,14 +15,23 @@ import (
 )
 
 const (
-	MinCapacity = 64 << 20
-	MaxCapacity = 2<<40 - 1<<20 // MBR/512-byte-sector addressing limit (just under 2 TiB)
-	chunk       = 1 << 20
+	MinCapacity    = 64 << 20
+	MaxCapacity    = 2<<40 - 1<<20 // MBR/512-byte-sector addressing limit (just under 2 TiB)
+	MaxCapacityGPT = 16 << 40      // GPT 64-bit LBA practical limit (16 TiB)
+	chunk          = 1 << 20
 )
 
 func ValidateCapacity(n int64) error {
-	if n < MinCapacity || n > MaxCapacity {
-		return fmt.Errorf("capacity must be between %d MiB and %d GiB", MinCapacity>>20, (MaxCapacity+(1<<20))>>30)
+	return ValidateCapacityForScheme(n, "mbr", "fat32")
+}
+
+func ValidateCapacityForScheme(n int64, scheme, filesystem string) error {
+	maxCap := int64(MaxCapacity)
+	if scheme == "gpt" && filesystem != "fat32" {
+		maxCap = MaxCapacityGPT
+	}
+	if n < MinCapacity || n > maxCap {
+		return fmt.Errorf("capacity must be between %d MiB and %d GiB for %s/%s", MinCapacity>>20, (maxCap+(1<<20))>>30, filesystem, scheme)
 	}
 	return nil
 }
