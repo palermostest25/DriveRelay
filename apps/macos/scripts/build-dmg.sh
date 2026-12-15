@@ -89,6 +89,6 @@ fi
 
 echo "==> Verify"
 hdiutil verify "$DMG"
-lipo -archs "$APP/Contents/MacOS/DriveRelay" "$APP/Contents/MacOS/driverelay-engine"
+for f in DriveRelay driverelay-engine; do echo "$f: $(lipo -archs "$APP/Contents/MacOS/$f")"; done
 ls -lh "$DMG"
 echo "$DMG"
