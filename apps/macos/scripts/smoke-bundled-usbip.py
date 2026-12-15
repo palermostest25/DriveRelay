@@ -38,6 +38,31 @@ def find_partition_by_volume(vol_name):
     return None
 
 
+def dump_usb_diagnostics(serial, drive_id, api_fn):
+    print("=== DIAGNOSTICS ON FAILURE ===", flush=True)
+    try:
+        print("Drive API state:", json.dumps(api_fn(f"/api/v1/drives/{drive_id}"), indent=2), flush=True)
+    except Exception as exc:
+        print("Drive API failed:", exc, flush=True)
+    try:
+        print(subprocess.check_output(["/usr/sbin/diskutil", "list"], text=True), flush=True)
+        listing = diskutil("list", "-plist", "external")
+        for whole in listing.get("AllDisksAndPartitions", []):
+            wid = whole["DeviceIdentifier"]
+            print(f"--- diskutil info {wid} ---", flush=True)
+            print(subprocess.check_output(["/usr/sbin/diskutil", "info", wid], text=True), flush=True)
+            for p in whole.get("Partitions", []):
+                pid = p["DeviceIdentifier"]
+                print(f"--- diskutil info {pid} ---", flush=True)
+                print(subprocess.check_output(["/usr/sbin/diskutil", "info", pid], text=True), flush=True)
+                r = subprocess.run(["/sbin/fsck_exfat", "-n", f"/dev/{pid}"], capture_output=True, text=True)
+                print(f"--- fsck_exfat -n /dev/{pid} (rc={r.returncode}) ---\n{r.stdout}\n{r.stderr}", flush=True)
+                m = subprocess.run(["/usr/sbin/diskutil", "mount", pid], capture_output=True, text=True)
+                print(f"--- diskutil mount {pid} (rc={m.returncode}) ---\n{m.stdout}\n{m.stderr}", flush=True)
+    except Exception as exc:
+        print("diskutil diagnostics failed:", exc, flush=True)
+
+
 def main():
     app, server_binary = map(Path, sys.argv[1:])
     engine = app / "Contents/MacOS/driverelay-engine"
@@ -89,6 +114,7 @@ def main():
                             disk, part_dev, mountpoint, part_info = eventually(
                                 lambda: find_partition_by_volume(vol_name),
                                 f"USB enumeration and mount for {vol_name}",
+                                timeout=25,
                             )
                             whole_info = diskutil("info", "-plist", disk)
                             assert whole_info["BusProtocol"] == "USB", whole_info
@@ -106,6 +132,9 @@ def main():
                             connection.send_signal(signal.SIGINT)
                             assert connection.wait(timeout=20) == 0, f"Engine failed clean release in {log_name}"
                             assert api(f'/api/v1/drives/{drive["id"]}')["lease"]["state"] == "free"
+                        except Exception:
+                            dump_usb_diagnostics(drive["usb_serial"], drive["id"], api)
+                            raise
                         finally:
                             if connection.poll() is None:
                                 if disk:

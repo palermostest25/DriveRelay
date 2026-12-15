@@ -34,49 +34,18 @@ func exFATTableChecksum(data []byte) uint32 {
 	return sum
 }
 
-// buildCompressedUpcaseTable constructs a valid compressed Microsoft exFAT BMP up-case table
-// using 0xFFFF run-length encoding for identity spans (§7.2).
-func buildCompressedUpcaseTable() []byte {
-	var words []uint16
-	c := 0
-	for c <= 0xFFFF {
+// buildUpcaseTable constructs the full 128 KiB (65,536-entry) BMP up-case table per
+// Microsoft exFAT Specification Rev 1.00 §7.2 (uncompressed for maximum cross-OS compatibility,
+// including macOS FSKit/fsck_exfat, Windows, Linux, and embedded DJ hardware).
+func buildUpcaseTable() []byte {
+	out := make([]byte, 65536*2)
+	for c := 0; c <= 0xFFFF; c++ {
 		r := rune(c)
 		up := unicode.ToUpper(r)
 		if up > 0xFFFF {
 			up = r
 		}
-		if uint16(up) == uint16(c) {
-			runStart := c
-			for c <= 0xFFFF {
-				u := unicode.ToUpper(rune(c))
-				if u > 0xFFFF {
-					u = rune(c)
-				}
-				if uint16(u) != uint16(c) {
-					break
-				}
-				c++
-			}
-			runLen := c - runStart
-			// Only compress runs >= 3 characters and skip trailing identity tail to keep table compact.
-			if c > 0xFFFF {
-				break
-			}
-			if runLen >= 3 {
-				words = append(words, 0xFFFF, uint16(runLen))
-			} else {
-				for k := runStart; k < c; k++ {
-					words = append(words, uint16(k))
-				}
-			}
-		} else {
-			words = append(words, uint16(up))
-			c++
-		}
-	}
-	out := make([]byte, len(words)*2)
-	for i, w := range words {
-		binary.LittleEndian.PutUint16(out[i*2:i*2+2], w)
+		binary.LittleEndian.PutUint16(out[c*2:c*2+2], uint16(up))
 	}
 	return out
 }
@@ -132,7 +101,7 @@ func formatExFATPartition(f *os.File, startLBA uint64, partSectors uint64, volSe
 		bitmapClusters = 1
 	}
 
-	upcaseTable := buildCompressedUpcaseTable()
+	upcaseTable := buildUpcaseTable()
 	upcaseChecksum := exFATTableChecksum(upcaseTable)
 	upcaseClusters := (uint64(len(upcaseTable)) + clusterBytes - 1) / clusterBytes
 	if upcaseClusters == 0 {
@@ -243,10 +212,14 @@ func formatExFATPartition(f *os.File, startLBA uint64, partSectors uint64, volSe
 	if len(u16Lab) > 11 {
 		u16Lab = u16Lab[:11]
 	}
-	rootDir[0] = 0x83
-	rootDir[1] = byte(len(u16Lab))
-	for i, r := range u16Lab {
-		binary.LittleEndian.PutUint16(rootDir[2+i*2:4+i*2], r)
+	if len(u16Lab) == 0 {
+		rootDir[0] = 0x03 // Empty/unused volume label entry per exFAT spec §7.3
+	} else {
+		rootDir[0] = 0x83
+		rootDir[1] = byte(len(u16Lab))
+		for i, r := range u16Lab {
+			binary.LittleEndian.PutUint16(rootDir[2+i*2:4+i*2], r)
+		}
 	}
 
 	// Entry 1: Allocation Bitmap (0x81)
