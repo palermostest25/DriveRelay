@@ -30,30 +30,39 @@ Notes:
 
 **Decision:** the Go userspace worker is the default driver. The kernel vudc path stays as a documented fallback for the compatibility-comparison step in the fallback strategy.
 
-## 2. macOS side — NOT RUN
+## 2. macOS side — bundled component verified on hosted Apple Silicon
 
-I have no access to a Mac or to rekordbox from this environment. None of the following has been executed, so none of it is confirmed:
+On 2026-12-15, [macOS CI run 49477007587](https://github.com/palermostest25/DriveRelay/actions/runs/49477007587)
+passed against commit `fcfa85d63504142d2ed0509f0c95f42ebebe315f` on a macOS 26 Apple Silicon runner.
+Evidence: [`poc-results/macos-bundled.txt`](poc-results/macos-bundled.txt).
 
-- Attaching with the signed upstream `karstx/usbip-macos` app.
-- `diskutil list/info`, IORegistry, Disk Arbitration properties, USB descriptors as macOS sees them.
-- Comparison with a real USB flash drive.
-- All 15 rekordbox test cases (device visible in Export mode, track/playlist/folder export, cues/beat grids, artwork/waveforms, Device Library vs OneLibrary, eject/reconnect persistence, incremental export, deletion, copy to real USB and test on DJ hardware).
-- Whether the upstream project's licence permits redistributing the signed app unchanged. Not reviewed.
+The test installs the **finished DMG** into a path with spaces, then uses its embedded
+Go engine and nested, original signed `usbip.app` against a disposable server and a
+256 MiB FAT32/MBR disk. No standalone `/Applications/usbip.app` is used.
 
-### To run it
+| Check | Result |
+|---|---|
+| Universal arm64/x86_64 app and engine build; DMG verifies | CONFIRMED |
+| Original upstream signing identity, full bundle file hashes, provisioning profile, USB entitlement and stapled ticket retained | CONFIRMED |
+| Native signature check accepts relocated component and rejects resource tampering | CONFIRMED; all 9 Swift tests pass against installed DMG |
+| `diskutil info -plist`: BusProtocol USB, Internal false, RemovableMedia true | CONFIRMED |
+| Stable drive serial appears in IORegistry USB tree | CONFIRMED |
+| Write a file, flush it, eject through `diskutil`, release lease cleanly | CONFIRMED |
+| Reconnect, read the same file, eject and release again | CONFIRMED |
 
-The test server is up now at `<VM_IP>` (the PoC VM), port **3241**, bus ID `1-1`, 8 GiB MBR+FAT32 volume labelled `VUSB_USER`, serial `D417E00000000002`, as the `driverelay-usb-worker` systemd service (restarts on failure). It speaks raw, unauthenticated USB/IP, so keep it on the LAN.
+Not run: native SwiftUI interactions, app-managed ejection, personal Mac network use,
+comparison against a physical USB stick, Intel runtime, the original 8 GiB Mac test,
+and all 15 rekordbox scenarios. This confirms USB storage functionality on the runner;
+it does not establish rekordbox or DJ hardware compatibility.
 
-1. Install the release from https://github.com/karstx/usbip-macos/releases in `/Applications`.
-2. On the Mac: `scripts/macos-poc-test.sh <VM_IP> userspace`. It records `diskutil`, `ioreg` and `system_profiler` output.
-3. Work through the rekordbox checklist in `docs/REKORDBOX_CHECKLIST.md` and tick off what you observe.
-4. For the kernel comparison: `scripts/macos-poc-test.sh <VM_IP> vudc` (port 3240).
-
-If the Mac test shows macOS rejecting the device, send me the script output. The fallback order in the brief (compare descriptors with a real stick, then try alternative gadget behaviour) applies from there.
+For the normal workflow, install the DriveRelay DMG and connect through its menu bar.
+For application compatibility testing, use `docs/REKORDBOX_CHECKLIST.md`.
+The older `scripts/macos-poc-test.sh` remains a developer-only raw USB/IP diagnostic
+that expects a standalone upstream app; it is not part of product installation.
 
 ## 3. Open risks
 
-1. macOS acceptance of the userspace device is unproven. Linux acceptance does not imply it.
+1. macOS USB storage acceptance is confirmed on the hosted Apple Silicon runner. Personal Mac and rekordbox compatibility remain unproven.
 2. The upstream macOS client's entitlement and licence terms decide whether we can ship it as a managed component.
 3. Durability model: the worker advertises a write cache (Linux reports `Write cache: enabled`). Writes are acknowledged once they reach the backing file via the host OS page cache; they become durable when the host issues `SYNCHRONIZE CACHE` (which calls `fsync`) or ejects. A server crash or power loss between those points can lose acknowledged writes, exactly as with a real flash drive's cache. Power-loss behaviour has not been tested, and a write-through option is not yet implemented.
 

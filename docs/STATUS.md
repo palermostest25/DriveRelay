@@ -14,11 +14,13 @@ Last updated: 2026-12-15. This file separates what has been **verified by runnin
 | API: auth, roles, per-drive permissions, login rate limit, token revoke, snapshot / restore / clone / format / archive, corrupt-snapshot refusal, restart fencing, tunnel handshake and takeover, lease kept alive by an attached tunnel | `services/server/server_test.go` (`go test -race`) |
 | Whole stack on a Debian VM: kernel `usbip` -> CLI bridge -> TLS 1.3 tunnel -> server -> image; write, detach, reattach, fsck, checksums, competing client refused, `kill -9` crash fenced, recover, check | `scripts/e2e-linux-stack.sh`, 15/15, `docs/poc-results/e2e-linux-stack.txt` |
 | Debian installer is idempotent and upgrades in place without touching data or config | run on the VM |
+| Bundled macOS USB component: original signature/profile/ticket preserved through signing and DMG installation; relocated paths with spaces; tampered resource rejected | macOS CI run `49477007587`, 9 Swift tests pass, `docs/poc-results/macos-bundled.txt` |
+| macOS 26 Apple Silicon: shipped engine + bundled component enumerates as external removable USB storage; stable serial in IORegistry; file write, OS eject, clean lease release, reconnect and persistence | Same CI run; `apps/macos/scripts/smoke-bundled-usbip.py`, 256 MiB FAT32/MBR test disk, two cycles |
 
 ## Written but NOT verified
 
-- **The Mac app at runtime.** It compiles as a universal binary and its 7 unit tests pass on a GitHub macOS runner (address handling, drive decoding, connect rules, BSD-disk discovery from `system_profiler` JSON, version comparison). Never run by a person: USB attach, Keychain, `diskutil` eject, notifications, launch at login, the UI layout are all unexercised. The engine inside it (Go) is the same code verified on Linux.
-- **Everything else on macOS.** No Mac was available. The upstream `usbip-macos` invocation (`-r HOST -p PORT attach --busid ID`) in the CLI and in `scripts/macos-poc-test.sh` is taken from research and has not been run.
+- **The Mac app UI at runtime.** The universal app compiles and all 9 Swift tests pass on a GitHub macOS runner. The packaged Go engine and bundled USB component have been exercised on macOS with real attachment, writes, OS ejection and reconnect persistence. The SwiftUI controls, Keychain, notifications, launch at login and app-managed ejection have not been exercised by a person.
+- **Other macOS configurations.** Runtime tests used the GitHub macOS 26 Apple Silicon runner over loopback, with a 256 MiB test drive. Intel runtime, older supported macOS releases, an 8 GiB Mac test, remote networks and comparison with a physical USB stick remain untested.
 - **rekordbox compatibility.** Not tested at all. `docs/REKORDBOX_CHECKLIST.md` is the manual test plan. Do not assume it works.
 - Web UI (`services/server/web`): JavaScript parses, assets are embedded and served, but it has **not been opened in a browser**. Expect rough edges.
 - SSE event stream, `/metrics`, image download endpoint: implemented, no automated test.
@@ -56,7 +58,7 @@ Last updated: 2026-12-15. This file separates what has been **verified by runnin
 
 ## Decisions needed from the owner
 
-1. **A Mac and rekordbox session** to run `scripts/macos-poc-test.sh <VM_IP> userspace` and the checklist. This is the single biggest unknown: until macOS accepts the device, the rest is built on an unproven assumption.
+1. **A personal Mac and rekordbox session** to exercise the native UI and the rekordbox checklist. The USB mechanism is confirmed on the hosted Apple Silicon Mac, but rekordbox compatibility is still unproven.
 2. **Upstream redistribution permission:** no licence or explicit grant was found when rechecking the source tree, Cargo metadata and release notes. The bundled component retains upstream notices and signing. See `THIRD_PARTY.md`.
 3. Permission to deploy the container to the Docker host / TrueNAS (nothing has been deployed there).
 4. Product name and USB vendor/product ID plan.
