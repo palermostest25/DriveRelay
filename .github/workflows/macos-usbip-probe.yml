@@ -1,0 +1,67 @@
+name: macOS usbip probe
+# Manual experiment: verifies the pinned upstream usbip.app release and tries a real attach against
+# our server on a macOS runner. Results are informational (a CI VM may not support virtual USB
+# host controllers); every step continues on error so all evidence is collected.
+on: workflow_dispatch
+jobs:
+  probe:
+    runs-on: macos-latest
+    continue-on-error: true
+    env:
+      USBIP_URL: https://github.com/karstx/usbip-macos/releases/download/v0.1.0/usbip-0.1.0.dmg
+      USBIP_SHA256: fec0e423f11ad567398aa45da4ded1d7c2e531c569e5db7f8affc2e91d19aaf1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod, cache: true }
+      - name: Download and verify upstream release
+        run: |
+          mkdir -p probe && cd probe
+          curl -fsSL -o usbip.dmg "$USBIP_URL"
+          echo "$USBIP_SHA256  usbip.dmg" | shasum -a 256 -c -
+          hdiutil attach usbip.dmg -nobrowse -readonly -mountpoint /tmp/usbipvol
+          ls -la /tmp/usbipvol
+          sudo ditto /tmp/usbipvol/usbip.app /Applications/usbip.app
+          hdiutil detach /tmp/usbipvol
+      - name: Signature facts to pin
+        continue-on-error: true
+        run: |
+          APP=/Applications/usbip.app
+          codesign --verify --deep --strict --verbose=2 "$APP"; echo "verify exit=$?"
+          codesign -dvv "$APP" 2>&1 | grep -E "Identifier|Authority|TeamIdentifier|Timestamp|flags|Format"
+          echo "--- entitlements"; codesign -d --entitlements - --xml "$APP" 2>/dev/null | plutil -p - 2>/dev/null || codesign -d --entitlements :- "$APP"
+          echo "--- spctl"; spctl --assess --type execute --verbose=4 "$APP" 2>&1
+          echo "--- stapler"; xcrun stapler validate "$APP" 2>&1 | tail -2
+          echo "--- provisioning profile present"; ls "$APP/Contents/embedded.provisionprofile" 2>&1
+          echo "--- archs"; lipo -archs "$APP/Contents/MacOS/usbip-macos"
+      - name: Does the CLI syntax we use exist? (list against a closed port)
+        continue-on-error: true
+        run: |
+          /Applications/usbip.app/Contents/MacOS/usbip-macos --help 2>&1 | head -30
+          echo "--- list"; /Applications/usbip.app/Contents/MacOS/usbip-macos -r 127.0.0.1 -p 1 list 2>&1 | head -5
+          echo "--- attach --help"; /Applications/usbip.app/Contents/MacOS/usbip-macos attach --help 2>&1 | head -20
+      - name: Real attach attempt against our server
+        continue-on-error: true
+        run: |
+          mkdir -p bin /tmp/drdata
+          go build -o bin/server ./services/server
+          go build -o bin/engine ./cli/driverelay
+          DRIVERELAY_DATA=/tmp/drdata DRIVERELAY_ADMIN_PASSWORD=probe-password-1 DRIVERELAY_TUNNEL_HOST=127.0.0.1 bin/server > /tmp/server.log 2>&1 &
+          for i in $(seq 1 20); do curl -fs localhost:8080/healthz >/dev/null && break; sleep 1; done
+          TOKEN=$(curl -fs -X POST localhost:8080/api/v1/auth/login -d '{"username":"admin","password":"probe-password-1"}' | python3 -c 'import sys,json;print(json.load(sys.stdin)["token"])')
+          curl -fs -X POST localhost:8080/api/v1/drives -H "Authorization: Bearer $TOKEN" -d '{"name":"probe","capacity_bytes":268435456,"label":"PROBE"}' >/dev/null
+          export DRIVERELAY_SERVER=http://127.0.0.1:8080 DRIVERELAY_TOKEN="$TOKEN" DRIVERELAY_CLIENT_ID=ci-probe
+          (bin/engine connect -json probe > /tmp/engine.log 2>&1 &) 
+          sleep 25
+          echo "=== engine events"; cat /tmp/engine.log
+          echo "=== USB tree"; system_profiler SPUSBDataType 2>&1 | head -60
+          echo "=== diskutil"; diskutil list 2>&1 | head -30
+          echo "=== server log"; tail -20 /tmp/server.log
+          pkill -INT -f "bin/engine connect" || true; sleep 5; cat /tmp/engine.log | tail -5
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-logs
+          path: |
+            /tmp/engine.log
+            /tmp/server.log
