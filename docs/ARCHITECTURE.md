@@ -12,7 +12,7 @@
 │                                                                          │
 │  ┌────────────────────────────────────┐   ┌───────────────────────────┐  │
 │  │ Native SwiftUI App (Menu Bar + UI) │   │ Upstream Signed Component │  │
-│  │ - Auth (Keychain / OIDC / Token)   │   │ /Applications/usbip.app   │  │
+│  │ - Auth (Keychain / OIDC / Token)   │   │ bundled usbip.app   │  │
 │  │ - Control API client (HTTPS)       │   │ (unmodified, notarized,   │  │
 │  │ - DiskArbitration Safe Eject       │   │  IOUSBHostController      │  │
 │  │ - Local Encrypted Tunnel Bridge    │◄──┼──► 127.0.0.1:<ephemeral>  │  │
@@ -64,7 +64,7 @@
    - Web file browsing and cloud file sync operate strictly on quiesced drives or immutable consistent snapshots — never concurrently with an active writable USB attachment.
 4. **Encrypted, Authenticated Transport**:
    - Raw TCP port `3240` is **never** exposed to the public internet (LAN PoC testing only; production uses authenticated TLS or WSS tunnels).
-   - The macOS client authenticates to the control plane, acquires a drive lease + short-lived data-plane session token, opens an encrypted TLS/WSS tunnel (working cleanly over LAN, WireGuard, Tailscale, or standard HTTPS reverse proxies like Traefik), binds a loopback-only ephemeral port `127.0.0.1:<port>`, and attaches unmodified `/Applications/usbip.app/Contents/MacOS/usbip-macos` to loopback.
+   - The macOS client authenticates to the control plane, acquires a drive lease + short-lived data-plane session token, opens an encrypted TLS/WSS tunnel (working cleanly over LAN, WireGuard, Tailscale, or standard HTTPS reverse proxies like Traefik), binds a loopback-only ephemeral port `127.0.0.1:<port>`, and attaches the unmodified `DriveRelay.app/Contents/Helpers/usbip.app/Contents/MacOS/usbip-macos` to loopback. The app passes the exact verified executable path through `DRIVERELAY_USBIP_BINARY`; the component needs no separate installation.
 5. **Coordinated Safe Ejection**:
    1. macOS client calls DiskArbitration `DADiskUnmount` / `DADiskEject` (fails safely if rekordbox holds open files — never silently force-ejects).
    2. macOS flushes pending dirty pages and sends SCSI `SYNCHRONIZE CACHE` + `START STOP UNIT (eject)`.

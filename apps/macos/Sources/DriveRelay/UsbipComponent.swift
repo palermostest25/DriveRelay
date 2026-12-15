@@ -1,13 +1,18 @@
 import Foundation
+import Security
 
-/// The upstream signed `usbip.app` (karstx/usbip-macos) is an external dependency: it holds Apple's
-/// restricted IOUSBHostControllerInterface entitlement, which a rebuilt copy would lose, and its
-/// repository has no licence permitting redistribution. We detect and verify it; we never bundle it.
+/// Run the upstream app in place, preserving its signature, provisioning profile and USB entitlement.
 enum UsbipComponent {
-    static let appPath = "/Applications/usbip.app"
-    static let binaryPath = "/Applications/usbip.app/Contents/MacOS/usbip-macos"
-    static let releasesURL = URL(string: "https://github.com/karstx/usbip-macos/releases")!
     static let entitlement = "com.apple.developer.usb.host-controller-interface"
+    static let signingRequirement = "anchor apple generic and identifier \"net.karstx.usbip\" and certificate leaf[subject.OU] = \"DXEF6FH82Q\""
+
+    static func appURL(in bundleURL: URL = Bundle.main.bundleURL) -> URL {
+        bundleURL.appendingPathComponent("Contents/Helpers/usbip.app", isDirectory: true)
+    }
+
+    static func binaryURL(in bundleURL: URL = Bundle.main.bundleURL) -> URL {
+        appURL(in: bundleURL).appendingPathComponent("Contents/MacOS/usbip-macos")
+    }
 
     enum Status: Equatable {
         case missing
@@ -16,19 +21,31 @@ enum UsbipComponent {
         var isUsable: Bool { self == .ready }
         var description: String {
             switch self {
-            case .missing: return "Not installed"
-            case .unsigned(let why): return "Installed but not verified: \(why)"
-            case .ready: return "Installed and signature verified"
+            case .missing: return "Bundled component missing — reinstall DriveRelay"
+            case .unsigned(let why): return "Bundled component could not be verified: \(why)"
+            case .ready: return "Included — original signature verified"
             }
         }
     }
 
-    static func status() -> Status {
-        guard FileManager.default.isExecutableFile(atPath: binaryPath) else { return .missing }
-        let verify = Ejector.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", appPath])
-        guard verify.status == 0 else { return .unsigned("code signature is invalid (the app was modified)") }
-        let ent = Ejector.run("/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", appPath])
-        guard ent.output.contains(entitlement) else { return .unsigned("it lacks the USB host-controller entitlement") }
+    static func status(in bundleURL: URL = Bundle.main.bundleURL) -> Status {
+        guard FileManager.default.isExecutableFile(atPath: binaryURL(in: bundleURL).path) else { return .missing }
+        var code: SecStaticCode?
+        var requirement: SecRequirement?
+        guard SecStaticCodeCreateWithPath(appURL(in: bundleURL) as CFURL, [], &code) == errSecSuccess,
+              let code,
+              SecRequirementCreateWithString(signingRequirement as CFString, [], &requirement) == errSecSuccess,
+              let requirement,
+              SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSCheckAllArchitectures | kSecCSStrictValidate), requirement) == errSecSuccess else {
+            return .unsigned("the original developer signature is invalid; reinstall DriveRelay")
+        }
+        var info: CFDictionary?
+        guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+              let signingInfo = info as? [String: Any],
+              let entitlements = signingInfo[kSecCodeInfoEntitlementsDict as String] as? [String: Any],
+              entitlements[entitlement] as? Bool == true else {
+            return .unsigned("the USB host-controller entitlement is missing")
+        }
         return .ready
     }
 }

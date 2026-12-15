@@ -239,10 +239,9 @@ struct SettingsTab: View {
             Section("USB/IP component") {
                 LabeledContent("Status", value: model.usbip.description)
                 if !model.usbip.isUsable {
-                    Text("DriveRelay uses the signed usbip.app from karstx/usbip-macos to present a virtual USB device. Download usbip-*.dmg from its releases page and drag usbip.app into /Applications.")
+                    Text("The USB component is included in DriveRelay. Reinstall DriveRelay from its DMG if this component is missing or damaged.")
                         .font(.caption).foregroundStyle(.secondary)
                     HStack {
-                        Button("Open download page") { NSWorkspace.shared.open(UsbipComponent.releasesURL) }
                         Button("Re-check") { Task { await model.refresh() } }
                     }
                 }

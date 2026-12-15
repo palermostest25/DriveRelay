@@ -31,7 +31,7 @@ Last updated: 2026-12-15. This file separates what has been **verified by runnin
 ## Known limitations of what exists
 
 - **No silent auto-update.** The app checks GitHub for a newer release and opens the page; Sparkle-style updates need a signing key and a notarised build.
-- **The USB/IP component is not bundled.** `usbip.app` (karstx/usbip-macos) must be installed separately: it has no licence permitting redistribution and carries an Apple entitlement a rebuild would lose.
+- **USB component distribution.** The DMG now embeds the original signed `usbip.app` unchanged and uses it automatically. Upstream still publishes no redistribution licence; permission for public distribution remains unresolved. See `THIRD_PARTY.md`.
 - **Unnotarised builds** trigger Gatekeeper until a Developer ID certificate and notarisation credentials are added as repository secrets (`MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`, `MACOS_SIGN_IDENTITY`, `NOTARY_APPLE_ID`, `NOTARY_TEAM_ID`, `NOTARY_PASSWORD`).
 
 - **Single-writer attach only.** There is no read-only attach and no safe read-only file browsing while a drive is attached. Browsing a free drive's files from the web is not implemented.
@@ -57,6 +57,6 @@ Last updated: 2026-12-15. This file separates what has been **verified by runnin
 ## Decisions needed from the owner
 
 1. **A Mac and rekordbox session** to run `scripts/macos-poc-test.sh <VM_IP> userspace` and the checklist. This is the single biggest unknown: until macOS accepts the device, the rest is built on an unproven assumption.
-2. **Licence check** for redistributing the upstream signed `usbip-macos`: not reviewed.
+2. **Upstream redistribution permission:** no licence or explicit grant was found when rechecking the source tree, Cargo metadata and release notes. The bundled component retains upstream notices and signing. See `THIRD_PARTY.md`.
 3. Permission to deploy the container to the Docker host / TrueNAS (nothing has been deployed there).
 4. Product name and USB vendor/product ID plan.

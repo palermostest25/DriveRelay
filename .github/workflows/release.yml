@@ -77,6 +77,8 @@ jobs:
           NOTARY_TEAM_ID: ${{ secrets.NOTARY_TEAM_ID }}
           NOTARY_PASSWORD: ${{ secrets.NOTARY_PASSWORD }}
         run: apps/macos/scripts/build-dmg.sh "${GITHUB_REF_NAME}"
+      - name: Verify shipped component, real USB attach and persistence
+        run: bash apps/macos/scripts/check-dmg.sh "dist/macos/DriveRelay-${GITHUB_REF_NAME#v}.dmg"
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/macos/*.dmg

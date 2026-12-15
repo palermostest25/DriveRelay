@@ -222,11 +222,19 @@ func cmdLogin(ctx context.Context, args []string) {
 func defaultUSBIPCmd(port int, busid string) []string {
 	switch runtime.GOOS {
 	case "darwin":
-		// Unmodified, signed upstream client (karstx/usbip-macos). Syntax per its README; verify on your Mac.
-		return []string{"/Applications/usbip.app/Contents/MacOS/usbip-macos", "-r", "127.0.0.1", "-p", fmt.Sprint(port), "attach", "--busid", busid}
+		return macOSUSBIPCmd(port, busid)
 	default:
 		return []string{"usbip", "--tcp-port", fmt.Sprint(port), "attach", "-r", "127.0.0.1", "-b", busid}
 	}
+}
+
+func macOSUSBIPCmd(port int, busid string) []string {
+	// The native app supplies its verified, bundled executable. Keep the standalone CLI default.
+	binary := os.Getenv("DRIVERELAY_USBIP_BINARY")
+	if binary == "" {
+		binary = "/Applications/usbip.app/Contents/MacOS/usbip-macos"
+	}
+	return []string{binary, "-r", "127.0.0.1", "-p", fmt.Sprint(port), "attach", "--busid", busid}
 }
 
 // events writes human-readable lines, or one JSON object per line with -json (used by the macOS app).

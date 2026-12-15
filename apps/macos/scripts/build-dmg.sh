@@ -29,6 +29,10 @@ done
 lipo -create -output "$APP/Contents/MacOS/driverelay-engine" "$OUT/engine-arm64" "$OUT/engine-amd64"
 rm -f "$OUT"/engine-*
 
+echo "==> Bundled signed USB component"
+bash scripts/bundle-usbip.sh "$APP"
+cp "$ROOT/docs/THIRD_PARTY.md" "$APP/Contents/Resources/THIRD_PARTY.txt"
+
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -53,28 +57,32 @@ if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
   codesign --force --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" "$APP"
   SIGNED="Developer ID"
 else
-  codesign --force --deep --sign - "$APP"
+  # Sign our binaries explicitly. --deep while signing would replace the upstream signature
+  # and invalidate its restricted entitlement and provisioning profile.
+  codesign --force --sign - "$APP/Contents/MacOS/driverelay-engine"
+  codesign --force --sign - "$APP"
   SIGNED="ad-hoc (not notarised)"
 fi
 codesign --verify --deep --strict "$APP"
+(cd "$APP/Contents/Helpers/usbip.app" && shasum -a 256 -c "$APP/Contents/Resources/usbip-files.sha256")
 
 echo "==> DMG"
 STAGE="$OUT/dmg"
 mkdir -p "$STAGE"
-cp -R "$APP" "$STAGE/"
+ditto --rsrc --extattr "$APP" "$STAGE/DriveRelay.app"
 ln -s /Applications "$STAGE/Applications"
 cat > "$STAGE/READ ME FIRST.txt" <<TXT
 DriveRelay ${SHORT}  (signing: ${SIGNED})
 
 1. Drag DriveRelay.app to Applications.
-2. Install the USB/IP component once: download usbip-*.dmg from
-   https://github.com/karstx/usbip-macos/releases and drag usbip.app to /Applications.
-   (It holds Apple's USB host-controller entitlement, so it is not bundled here.)
-3. Open DriveRelay from Applications. It lives in the menu bar. Enter your server address and sign in.
+2. Open DriveRelay from Applications. It lives in the menu bar. Enter your server address and sign in.
+3. Select a drive and click Connect.
+
+The signed USB component is included and managed automatically. No additional download or install.
+Any macOS permission prompts still need your approval.
 
 If macOS says the app "cannot be opened" (builds without a Developer ID are not notarised):
-right-click DriveRelay.app > Open, then confirm. Or run:
-  xattr -dr com.apple.quarantine /Applications/DriveRelay.app
+right-click DriveRelay.app > Open, then confirm, or allow it in System Settings > Privacy & Security.
 TXT
 DMG="$OUT/DriveRelay-${SHORT}.dmg"
 hdiutil create -volname "DriveRelay" -srcfolder "$STAGE" -ov -format UDZO "$DMG"

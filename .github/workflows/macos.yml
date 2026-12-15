@@ -19,6 +19,8 @@ jobs:
         run: swift test
       - name: Build universal app and DMG
         run: apps/macos/scripts/build-dmg.sh 0.0.0-ci
+      - name: Verify shipped component, real USB attach and persistence
+        run: bash apps/macos/scripts/check-dmg.sh dist/macos/DriveRelay-0.0.0-ci.dmg
       - name: Smoke-check the embedded engine runs
         run: |
           APP=dist/macos/DriveRelay.app

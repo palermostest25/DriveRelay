@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"sync"
 	"syscall"
 	"testing"
@@ -14,6 +15,15 @@ import (
 
 	"github.com/palermostest25/DriveRelay/packages/client"
 )
+
+func TestBundledMacOSUSBIPCommandPreservesSpaces(t *testing.T) {
+	binary := "/Applications/My Apps/DriveRelay.app/Contents/Helpers/usbip.app/Contents/MacOS/usbip-macos"
+	t.Setenv("DRIVERELAY_USBIP_BINARY", binary)
+	want := []string{binary, "-r", "127.0.0.1", "-p", "12345", "attach", "--busid", "1-1"}
+	if got := macOSUSBIPCmd(12345, "1-1"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("command = %q, want %q", got, want)
+	}
+}
 
 type fakeServer struct {
 	mu        sync.Mutex

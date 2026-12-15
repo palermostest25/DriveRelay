@@ -59,8 +59,9 @@ final class ConnectionManager: ObservableObject {
 
     func connect(drive: Drive, server: URL, token: String) {
         guard !state.isActive else { return }
-        guard UsbipComponent.status().isUsable else {
-            fail("The USB/IP component is not installed. Open Settings and install it first.")
+        let componentStatus = UsbipComponent.status()
+        guard componentStatus.isUsable else {
+            fail(componentStatus.description)
             return
         }
         guard let engine = Self.engineURL else {
@@ -83,6 +84,8 @@ final class ConnectionManager: ObservableObject {
         env["DRIVERELAY_SERVER"] = server.absoluteString
         env["DRIVERELAY_TOKEN"] = token
         env["DRIVERELAY_CLIENT_ID"] = ClientID.value
+        // An environment value preserves paths containing spaces without shell parsing.
+        env["DRIVERELAY_USBIP_BINARY"] = UsbipComponent.binaryURL().path
         p.environment = env
         let out = Pipe(), err = Pipe()
         p.standardOutput = out

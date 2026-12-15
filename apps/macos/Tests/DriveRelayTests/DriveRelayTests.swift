@@ -2,6 +2,33 @@ import XCTest
 @testable import DriveRelay
 
 final class DriveRelayTests: XCTestCase {
+    func testMissingBundledComponent() {
+        XCTAssertEqual(UsbipComponent.status(in: URL(fileURLWithPath: "/nonexistent/DriveRelay.app")), .missing)
+    }
+
+    func testPackagedComponentSignatureAndTamperRejection() throws {
+        guard let path = ProcessInfo.processInfo.environment["DRIVERELAY_TEST_APP"] else {
+            throw XCTSkip("Runs against the finished DMG in macOS packaging CI")
+        }
+        let app = URL(fileURLWithPath: path)
+        XCTAssertEqual(UsbipComponent.status(in: app), .ready)
+        // Relocation must work, and modifying a signed resource must fail closed.
+        let temporary = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let relocated = temporary.appendingPathComponent("Folder With Spaces/DriveRelay.app")
+        let helper = UsbipComponent.appURL(in: relocated)
+        try FileManager.default.createDirectory(at: helper.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: UsbipComponent.appURL(in: app), to: helper)
+        XCTAssertEqual(UsbipComponent.status(in: relocated), .ready)
+        let plist = helper.appendingPathComponent("Contents/Info.plist")
+        var data = try Data(contentsOf: plist)
+        data.append(Data("\n<!-- modified -->\n".utf8))
+        try data.write(to: plist)
+        guard case .unsigned = UsbipComponent.status(in: relocated) else {
+            return XCTFail("A modified USB component must not be accepted")
+        }
+    }
+
     func testServerAddressNormalisation() {
         XCTAssertEqual(ServerAddress.normalize("relay.local:8080")?.absoluteString, "http://relay.local:8080")
         XCTAssertEqual(ServerAddress.normalize("https://x.example.com/")?.absoluteString, "https://x.example.com")

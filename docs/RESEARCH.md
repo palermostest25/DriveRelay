@@ -39,14 +39,10 @@ Inspected release: `v0.1.0` (published `2026-12-13`, asset `usbip-0.1.0.dmg`, 3,
    - `IOUSBHostControllerInterface` does not support USB bulk streams (UAS) or reliable isochronous streams, neither of which affects standard Bulk-Only Transport (BOT) USB Mass Storage (`0x08 / 0x06 / 0x50`).
 
 5. **Licensing & Redistribution Strategy (Critical)**
-   - As of `2026-12-15`, `karstx/usbip-macos` contains **no `LICENSE` file** (`license: null` in GitHub metadata). Under default copyright law, that means all rights reserved — we **must not** vendor its source code or redistribute `usbip.app` inside our repository or DMG.
-   - **Strategy**:
-     - Treat the unmodified upstream signed `/Applications/usbip.app` as an **external managed runtime dependency**.
-     - Our native SwiftUI macOS application detects `/Applications/usbip.app`, verifies its code signature and `com.apple.developer.usb.host-controller-interface` entitlement via macOS Security APIs, and provides a guided installer that downloads the official release directly from `https://github.com/karstx/usbip-macos/releases` and verifies `SHA256SUMS`.
-     - Our macOS app owns authentication, control-plane API, lease management, safe DiskArbitration unmount/eject, and an **encrypted local TCP bridge (`127.0.0.1:<ephemeral-port>`)** over TLS/WSS to our server. It spawns the unmodified `/Applications/usbip.app/Contents/MacOS/usbip-macos -r 127.0.0.1 -p <port> attach --busid <busid>` — meaning raw unencrypted USB/IP never leaves loopback.
-     - Abstract the attachment layer behind a `USBAttachmentDriver` protocol so that if we later obtain our own Apple `com.apple.developer.usb.host-controller-interface` entitlement, a native in-process Swift/Rust driver can be plugged in cleanly without changing the rest of the platform.
-
----
+   - As rechecked on `2026-12-15`, upstream publishes no licence file or redistribution grant in its source tree, Cargo metadata or release notes. Redistribution permission remains unresolved; see `THIRD_PARTY.md`.
+   - At the owner's request, the DMG build now embeds the exact signed `v0.1.0` app under `DriveRelay.app/Contents/Helpers/usbip.app`. It verifies a pinned download hash, original Apple signing team `DXEF6FH82Q`, bundle identifier, USB entitlement, both architectures and the stapled ticket. It preserves the full upstream bundle and never re-signs it.
+   - The native client validates the original signer and granted entitlement using Security.framework before starting the embedded engine. It supplies the nested executable path as a single environment value, including when the app is installed in a path containing spaces.
+   - The standalone CLI still supports an existing `/Applications/usbip.app`; the packaged native app uses its bundled copy exclusively.
 
 ## 2. Server-Side Virtual USB Backends Comparison
 

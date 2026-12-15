@@ -16,7 +16,7 @@ Two things: a server (Docker Compose) and a Mac app (DMG).
 
 One container, no privileged mode, no kernel modules. Data lives in the `driverelay-data` volume (or bind-mount a TrueNAS dataset, see `compose.yaml`). Put port 8080 behind your HTTPS reverse proxy; publish 3242 (TLS 1.3 USB data plane) directly or over WireGuard/Tailscale, never through an HTTP proxy. Prefer a VM without Docker? `deployment/install-debian.sh`.
 
-**2. Mac app**: download `DriveRelay-<version>.dmg` from the Releases page, drag the app to Applications, and install the signed [usbip.app](https://github.com/karstx/usbip-macos/releases) component once (it holds Apple's USB entitlement, so it is deliberately not bundled). Open DriveRelay from the menu bar, enter the server address, sign in, click Connect. Builds without a Developer ID are not notarised: right-click > Open the first time.
+**2. Mac app**: download `DriveRelay-<version>.dmg` from the Releases page and drag DriveRelay to Applications. The original signed USB component is included inside the app and managed automatically; no separate download or installation is needed. Open DriveRelay from the menu bar, enter the server address, sign in, click Connect. Builds without a Developer ID are not notarised: right-click > Open the first time.
 
 **Status: the server side is verified on Linux; the Mac app compiles and passes its unit tests on a CI runner, but has not been run against a real USB attach, and nothing has been tested in rekordbox. Read `docs/STATUS.md`.**
 
