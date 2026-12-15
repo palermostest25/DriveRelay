@@ -207,7 +207,7 @@ func buildFAT32BootSector(partSectors uint32, spc uint8, fatSectors uint32, hidd
 
 func buildFSInfo(freeClusters uint32) [SectorSize]byte {
 	var f [SectorSize]byte
-	binary.LittleEndian.PutUint32(f[0:4], 0x41615252)   // FSI_LeadSig
+	binary.LittleEndian.PutUint32(f[0:4], 0x41615252)     // FSI_LeadSig
 	binary.LittleEndian.PutUint32(f[484:488], 0x61417272) // FSI_StrucSig
 	binary.LittleEndian.PutUint32(f[488:492], freeClusters)
 	binary.LittleEndian.PutUint32(f[492:496], 3)          // FSI_Nxt_Free

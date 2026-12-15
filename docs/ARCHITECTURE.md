@@ -2,6 +2,8 @@
 
 > Working repository name: `DriveRelay` (permanent product branding intentionally left undecided and configurable).
 
+> **Design document.** This describes the target architecture. Several parts (cloud storage providers, sync/backup engine, native macOS app, OIDC, webhooks, physical replication, exFAT, Driver B as a managed worker) are **not implemented**. See `STATUS.md` for what exists and what has been verified. The server as built is one binary (API + web UI + TLS data plane + embedded userspace USB driver).
+
 ## 1. High-Level Design
 
 ```

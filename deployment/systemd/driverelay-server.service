@@ -1,0 +1,23 @@
+[Unit]
+Description=DriveRelay server (control plane, web UI, USB data-plane tunnel)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=-/etc/driverelay/server.env
+ExecStart=/usr/local/bin/driverelay-server
+Restart=always
+RestartSec=2
+User=driverelay
+Group=driverelay
+StateDirectory=driverelay-server
+Environment=DRIVERELAY_DATA=/var/lib/driverelay-server
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/driverelay-server
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

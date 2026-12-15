@@ -88,17 +88,17 @@ type MassStorageDevice struct {
 	epInHalted     bool
 	epOutHalted    bool
 
-	phase          botPhase
-	tag            uint32
-	expected       uint32
-	transferred    uint32
-	cswStatus      byte
-	sense          senseCode
-	dataIn         []byte
-	dataOutOffset  int64
-	dataOutRemain  uint32
-	dataOutDrop    bool
-	dataOutFUA     bool
+	phase         botPhase
+	tag           uint32
+	expected      uint32
+	transferred   uint32
+	cswStatus     byte
+	sense         senseCode
+	dataIn        []byte
+	dataOutOffset int64
+	dataOutRemain uint32
+	dataOutDrop   bool
+	dataOutFUA    bool
 }
 
 func NewMassStorageDevice(identity DeviceIdentity, backend BlockDevice, callbacks DeviceCallbacks) *MassStorageDevice {

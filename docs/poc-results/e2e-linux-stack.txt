@@ -1,0 +1,27 @@
+drive e2e-1797311324 id=c03146db9f8f126cdb72e201fa5866de image=/var/lib/driverelay-server/drives/c03146db9f8f126cdb72e201fa5866de.img
+== 1. connect through bridge + TLS tunnel ==
+PASS: kernel usbip client attached via TLS tunnel -> /dev/sdb
+PASS: USB serial seen by Linux (879D5D4F1FDA4CB6) equals the drive's stable serial
+PASS: second client is refused while leased
+== 2. write rekordbox-like data over the tunnel ==
+full-stack sequential write: 134217728 bytes (134 MB, 128 MiB) copied, 3.30368 s, 40.6 MB/s
+== 3. safe eject: detach, then SIGINT the connect command (clean release) ==
+PASS: clean release reported
+PASS: lease is free after release
+PASS: server-side image inspects clean (clean shutdown bit, FATs match)
+== 4. reconnect, verify persistence ==
+PASS: reattached /dev/sdb
+PASS: fsck.vfat clean after round trip
+PASS: data identical after reconnect (sha256)
+== 5. crash: kill -9 the client while attached ==
+waiting 53s for the lease to expire and be fenced...
+PASS: lease fenced (not freed) after client crash
+PASS: re-attach refused with an actionable 'fenced' message
+== 6. administrator recovery ==
+PASS: recover clears fence, flags needs_check
+PASS: check passes and clears flag
+== 7. final reconnect after recovery ==
+PASS: attach works again after recovery
+PASS: data survived the crash + recovery
+
+RESULT: 15 passed, 0 failed

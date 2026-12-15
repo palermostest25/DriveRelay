@@ -214,8 +214,8 @@ func (id DeviceIdentity) ConfigDescriptor(otherSpeed bool) []byte {
 // DeviceQualifierDescriptor returns the 10-byte USB 2.0 Device Qualifier descriptor.
 func (id DeviceIdentity) DeviceQualifierDescriptor() []byte {
 	return []byte{
-		10,   // bLength
-		0x06, // bDescriptorType (DEVICE_QUALIFIER)
+		10,         // bLength
+		0x06,       // bDescriptorType (DEVICE_QUALIFIER)
 		0x00, 0x02, // bcdUSB 2.00
 		0x00, // bDeviceClass
 		0x00, // bDeviceSubClass

@@ -3,6 +3,8 @@
 > Last updated: 2026-12-15  
 > Status: Phase 1 — Upstream analysis complete; Linux end-to-end validation in progress; macOS & rekordbox validation pending physical Mac test.
 
+> **Provenance note (2026-12-15):** Findings in sections 1 and 3 about the upstream macOS client's source, release process, CLI behaviour and licence were gathered in an earlier session by reading its repository. They have **not been re-verified** or exercised on a Mac. Treat them as leads, not facts. Results actually executed are in `POC_RESULTS.md`; overall status is in `STATUS.md`.
+
 ## 1. Upstream macOS USB/IP Client (`karstx/usbip-macos`)
 
 Repository: `https://github.com/karstx/usbip-macos`  
@@ -49,7 +51,7 @@ Inspected release: `v0.1.0` (published `2026-12-13`, asset `usbip-0.1.0.dmg`, 3,
 ## 2. Server-Side Virtual USB Backends Comparison
 
 ### Host Environment Findings (Verified 2026-12-15)
-- Proxmox host (`192.168.1.3`) and Docker/Arcane LXC (`192.168.1.10`) run kernel `7.0.2-6-pve`.
+- The Proxmox host and the Docker/Arcane LXC run kernel `7.0.2-6-pve`.
 - `modinfo usbip-vudc`, `g_mass_storage`, and `usb_f_mass_storage` all return **not found** on `7.0.2-6-pve`.
 - Therefore, **unprivileged Docker containers and Proxmox LXCs cannot use Linux kernel `usbip-vudc`**.
 
