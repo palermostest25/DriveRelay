@@ -31,7 +31,9 @@ jobs:
           echo 'DRIVERELAY_TEST_WEBDAV={"url":"http://127.0.0.1:19001/sub","prefix":"drive relay","username":"dav","password":"ci-dav"}' >> "$GITHUB_ENV"
       - run: go test -race -count=1 ./...
       - name: Provider conformance must have exercised every backend
-        run: go test -count=1 -run TestProviderConformance -v ./packages/storage/providers/ | tee conf.log && for b in local rclone s3 webdav; do grep -q -- "--- PASS: TestProviderConformance/$b" conf.log; done
+        run: |
+          go test -count=1 -run TestProviderConformance -v ./packages/storage/providers/ | tee conf.log
+          for b in local rclone s3 webdav; do grep -q -- "--- PASS: TestProviderConformance/$b" conf.log; done
       - name: Cross-build (linux arm64, darwin arm64 CLI)
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./services/server ./cli/driverelay
