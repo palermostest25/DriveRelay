@@ -284,6 +284,8 @@ final class ConnectionManager: ObservableObject {
         case "device_started":
             log("USB device attached. It should appear in Finder shortly.")
         case "reconnecting":
+            // After an eject, hand-over or emergency cut the tunnel closing is expected.
+            if stopRequested || handingOver { break }
             log("Network dropped; reconnecting. The drive stays mounted.", error: true)
             networkBanner = "Network dropped. Reconnecting… \(currentDrive) stays mounted and nothing is lost if it comes back within a minute."
             networkNotifyTask?.cancel()
