@@ -1,0 +1,43 @@
+# Binaries and build outputs
+/bin/
+/dist/
+/build/
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+
+# Disk images and local runtime state
+*.img
+*.raw
+*.qcow2
+*.dmg
+*.db
+*.db-shm
+*.db-wal
+.data/
+/var/
+
+# Node / Web
+node_modules/
+apps/web/dist/
+.turbo/
+
+# macOS / Xcode
+.DS_Store
+*.xcodeproj/
+*.xcworkspace/
+DerivedData/
+*.xcresult
+
+# Environment & secrets
+.env
+.env.local
+secrets/
+*.p12
+*.p8
+*.provisionprofile
+*.key
+*.pem

@@ -1,0 +1,136 @@
+================================================================
+VALIDATING TARGET: userspace-go (127.0.0.1:3241 busid=1-1)
+================================================================
+--- 1. usbip list ---
+Exportable USB devices
+======================
+ - 127.0.0.1
+        1-1: Generic : unknown product (1209:735c)
+           : /sys/devices/platform/virtual-usb/1-1
+           : (Defined at Interface level) (00/00/00)
+           :  0 - Mass Storage / SCSI / Bulk-Only (08/06/50)
+
+--- 2. usbip attach ---
+Detected USB block device: /dev/sdb (partition /dev/sdb1)
+--- 3. lsusb -v (device descriptors) ---
+
+Bus 002 Device 002: ID 1209:735c Generic Virtual Flash Drive
+Negotiated speed: High Speed (480Mbps)
+Device Descriptor:
+  bLength                18
+  bDescriptorType         1
+  bcdUSB               2.00
+  bDeviceClass            0 [unknown]
+  bDeviceSubClass         0 [unknown]
+  bDeviceProtocol         0 
+  bMaxPacketSize0        64
+  idVendor           0x1209 Generic
+  idProduct          0x735c Virtual Flash Drive
+  bcdDevice            1.00
+  iManufacturer           1 VirtualUSB
+  iProduct                2 Virtual Flash Drive
+  iSerial                 3 D417E00000000002
+  bNumConfigurations      1
+  Configuration Descriptor:
+    bLength                 9
+    bDescriptorType         2
+    wTotalLength       0x0020
+    bNumInterfaces          1
+    bConfigurationValue     1
+    iConfiguration          0 
+    bmAttributes         0x80
+      (Bus Powered)
+    MaxPower              200mA
+    Interface Descriptor:
+      bLength                 9
+      bDescriptorType         4
+      bInterfaceNumber        0
+      bAlternateSetting       0
+      bNumEndpoints           2
+      bInterfaceClass         8 Mass Storage
+      bInterfaceSubClass      6 SCSI
+      bInterfaceProtocol     80 Bulk-Only
+      iInterface              0 
+      Endpoint Descriptor:
+        bLength                 7
+        bDescriptorType         5
+        bEndpointAddress     0x81  EP 1 IN
+        bmAttributes            2
+          Transfer Type            Bulk
+          Synch Type               None
+          Usage Type               Data
+        wMaxPacketSize     0x0200  1x 512 bytes
+        bInterval               0
+      Endpoint Descriptor:
+        bLength                 7
+        bDescriptorType         5
+        bEndpointAddress     0x01  EP 1 OUT
+        bmAttributes            2
+          Transfer Type            Bulk
+          Synch Type               None
+          Usage Type               Data
+        wMaxPacketSize     0x0200  1x 512 bytes
+        bInterval               0
+Device Qualifier (for other device speed):
+  bLength                10
+  bDescriptorType         6
+  bcdUSB               2.00
+  bDeviceClass            0 [unknown]
+  bDeviceSubClass         0 [unknown]
+  bDeviceProtocol         0 
+  bMaxPacketSize0        64
+  bNumConfigurations      1
+Device Status:     0x0000
+  (Bus Powered)
+--- 4. SCSI INQUIRY + VPD 0x80 / 0x83 ---
+standard INQUIRY:
+  PQual=0  PDT=0  RMB=1  LU_CONG=0  hot_pluggable=0  version=0x05  [SPC-3]
+  [AERC=0]  [TrmTsk=0]  NormACA=0  HiSUP=0  Resp_data_format=2
+  SCCS=0  ACC=0  TPGS=0  3PC=0  Protect=0  [BQue=0]
+  EncServ=0  MultiP=0  [MChngr=0]  [ACKREQQ=0]  Addr16=0
+  [RelAdr=0]  WBus16=0  Sync=0  [Linked=0]  [TranDis=0]  CmdQue=0
+    length=36 (0x24)   Peripheral device type: disk
+ Vendor identification: VUSB    
+ Product identification: Virtual Flash   
+ Product revision level: 0100
+[VPD 0x80]
+VPD INQUIRY, page code=0x80:
+00 80 00 10 44 34 31 37  45 30 30 30 30 30 30 30    ....D417E0000000
+30 30 30 32                                         0002            
+
+[VPD 0x83]
+VPD INQUIRY, page code=0x83:
+00 83 00 2c 02 01 00 28  56 55 53 42 20 20 20 20    ...,...(VUSB    
+56 69 72 74 75 61 6c 20  46 6c 61 73 68 20 20 20    Virtual Flash   
+44 34 31 37 45 30 30 30  30 30 30 30 30 30 30 32    D417E00000000002
+
+--- 5. Block / Partition / Filesystem Inspection ---
+NAME   SIZE TYPE TRAN RM RO PTTYPE FSTYPE LABEL     SERIAL           VENDOR   MODEL
+sdb      8G disk usb   1  0 dos                     D417E00000000002 VUSB     Virtual Flash
+└─sdb1   8G part       1  0 dos    vfat   VUSB_USER                           
+Disk /dev/sdb: 8 GiB, 8589934592 bytes, 16777216 sectors
+Disk model: Virtual Flash   
+Units: sectors of 1 * 512 = 512 bytes
+Sector size (logical/physical): 512 bytes / 512 bytes
+I/O size (minimum/optimal): 512 bytes / 512 bytes
+Disklabel type: dos
+Disk identifier: 0x714df236
+
+Device     Boot Start      End  Sectors Size Id Type
+/dev/sdb1        2048 16777215 16775168   8G  c W95 FAT32 (LBA)
+/dev/sdb1: LABEL_FATBOOT="VUSB_USER" LABEL="VUSB_USER" UUID="D417-E002" BLOCK_SIZE="512" TYPE="vfat" PARTUUID="714df236-01"
+--- 6. fsck.vfat initial check ---
+fsck.fat 4.2 (2021-01-31)
+/dev/sdb1: 1 files, 1/262047 clusters
+--- 7. Mount, Write, Small Files (rekordbox-like tree), Checksum, Unmount ---
+--- 8. Throughput Benchmarks ---
+Sequential Write (64 MiB + fdatasync): 67108864 bytes (67 MB, 64 MiB) copied, 1.08608 s, 61.8 MB/s
+Sequential Read  (64 MiB cold cache):  67108864 bytes (67 MB, 64 MiB) copied, 1.02482 s, 65.5 MB/s
+fio 4K randrw (70/30): read_iops=1098 write_iops=483 read_lat_us=659 write_lat_us=21
+--- 9. Detach, Reattach, Verify Persistence & fsck.vfat ---
+fsck.fat 4.2 (2021-01-31)
+/dev/sdb1: 207 files, 2254/262047 clusters
+PASS: Persistence verified! (64 MiB track SHA256=076631e6993f3901a41ad3d473a60c716e07a88ea3a393f4745ea9dd34b0b7b9, 200 metadata files SHA256=20d5459a38ebe75e2d25c55b0bbbb34d8efad25f8362fcd52d0f95f77dc8ba39)
+fsck.fat 4.2 (2021-01-31)
+/dev/sdb1: 2 files, 2/262047 clusters
+RESULT [userspace-go]: ALL LINUX VHCI CHECKS PASSED

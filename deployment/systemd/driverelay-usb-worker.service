@@ -1,0 +1,20 @@
+[Unit]
+Description=DriveRelay userspace USB/IP mass-storage worker
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/usb-worker -listen 0.0.0.0:3241 -image /var/lib/driverelay/drives/poc-8g.img
+Restart=always
+RestartSec=2
+User=driverelay
+Group=driverelay
+StateDirectory=driverelay
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/driverelay
+
+[Install]
+WantedBy=multi-user.target
