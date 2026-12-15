@@ -25,6 +25,10 @@ node_modules/
 apps/web/dist/
 .turbo/
 
+# Python
+__pycache__/
+*.pyc
+
 # macOS / Xcode
 .DS_Store
 *.xcodeproj/
