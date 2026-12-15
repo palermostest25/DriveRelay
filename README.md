@@ -2,7 +2,7 @@
 
 A self-hosted server that presents storage to a Mac as a **real USB mass-storage device** over USB/IP, so applications such as rekordbox can export to "a USB stick" whose data actually lives on your server. Final branding is undecided.
 
-**Read `docs/STATUS.md` first**: it states exactly what has been verified, what has only been written, and what is missing. The bundled USB attachment, file writes, app-managed safe eject (including busy refusal), and reconnect persistence are verified on a macOS 26 Apple Silicon CI runner; **interactive SwiftUI usage and rekordbox compatibility have not been tested on a personal Mac yet.**
+**Read `docs/STATUS.md` first**: it states exactly what has been verified, what has only been written, and what is missing. On a macOS 26 Apple Silicon CI runner, the shipped DMG attaches FAT32 and exFAT/GPT drives as real USB storage, writes, ejects safely, reconnects with data intact, and self-updates. **The app has not yet been used by a person, and rekordbox compatibility is untested.**
 
 ## Install
 
@@ -18,8 +18,6 @@ One container, no privileged mode, no kernel modules. Data lives in the `drivere
 
 **2. Mac app**: download `DriveRelay-<version>.dmg` from the Releases page and drag DriveRelay to Applications. The original signed USB component is included inside the app and managed automatically; no separate download or installation is needed. Open DriveRelay from the menu bar, enter the server address, sign in, click Connect. Builds without a Developer ID are not notarised: right-click > Open the first time.
 
-**Status: the server side is verified on Linux, and the shipped macOS DMG's bundled USB component, real USB attach, file persistence, and safe eject are verified on a macOS 26 Apple Silicon runner. Interactive SwiftUI controls and rekordbox have not been tested yet. Read `docs/STATUS.md`.**
-
 Create and manage drives in the web console, or from the CLI:
 
     driverelay login -server http://HOST:8080 -user admin
@@ -28,12 +26,14 @@ Create and manage drives in the web console, or from the CLI:
 
 ## What exists
 
-- Userspace USB/IP + USB Bulk-Only + SCSI emulation; accepted by the stock Linux USB/IP client.
-- Server: web console, REST API, users, tokens, per-drive permissions, events, Prometheus metrics.
-- Exclusive write lease with fencing epochs; expired or crashed sessions are fenced, never silently handed over.
+- Userspace USB/IP + USB Bulk-Only + SCSI emulation (no kernel modules, no privileged container).
+- Drives: FAT32 or exFAT, MBR or GPT, or raw; sparse; up to 4 TiB+ with GPT; per-drive USB identity; optional write-through; import of existing disk images.
+- Exclusive write lease with fencing epochs; expired or crashed sessions are fenced, never silently handed over. Users with read access can attach a drive write-protected.
 - Authenticated TLS 1.3 data plane with certificate pinning (raw USB/IP is never exposed).
-- Sparse FAT32/MBR drives; snapshots, restore, clone, format, archive, image download, structural check.
-- Mac menu-bar app: Keychain credentials, safe eject (IOKit + diskutil, never forced), emergency disconnect, notifications, launch at login, and built-in self-updater (GitHub Releases + SHA-256 + signature verification + atomic replace & relaunch).
+- Snapshots, restore, clone, format, archive, image download, structural check, read-only file browser and file download.
+- Cloud sync and backup: deduplicated incremental image backups or file-tree sync to a local/NAS path, S3-compatible storage, WebDAV, or anything rclone supports (Google Drive, OneDrive, Dropbox, SFTP, SMB, ...); sync on eject or on a schedule; cloud restore; retention.
+- Users, roles, per-drive permissions, API tokens, OIDC single sign-on, signed webhooks, events, Prometheus metrics, redacted diagnostics bundle, update checker.
+- Mac menu-bar app: Keychain credentials, OIDC sign-in, safe eject (DiskArbitration, never forced), emergency disconnect, read-only connect, copy a virtual drive to a physical USB stick, notifications, launch at login, and a self-updater (SHA-256 + signature verified, atomic replace).
 
 ## Layout
 
@@ -41,7 +41,7 @@ Create and manage drives in the web console, or from the CLI:
     apps/macos          SwiftUI menu-bar app + DMG packaging (Swift package; embeds the Go engine)
     services/usb-worker standalone raw USB/IP worker used for the PoC (LAN testing only)
     packages/protocol   USB/IP wire protocol, descriptors, USB BOT + SCSI
-    packages/storage    FAT32/MBR builder + inspector, block device, sparse copy
+    packages/storage    FAT32/exFAT + MBR/GPT builder and inspector, file browser, cloud providers, block device
     packages/lease      exclusive write lease with fencing
     packages/store      SQLite (pure Go) schema and queries
     packages/client     Go client + authenticated bridge

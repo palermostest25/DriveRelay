@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	"net/url"
 	"os"
@@ -190,13 +191,13 @@ func TestCloudSyncPostEjectBackupRestoreAndRetention(t *testing.T) {
 		t.Fatalf("provider test failed: %v", testRes)
 	}
 
-	// Configure sync policy: image_incremental, sync_on_eject=true, keep_snapshots=2.
+	// Configure sync policy: image_incremental, sync_on_eject=true, keep_snapshots=1.
 	e.expect(200, e.admin, "PUT", "/api/v1/drives/"+driveID+"/sync-policy", map[string]any{
 		"provider_id":    provID,
 		"mode":           "image_incremental",
 		"prefix":         "dj-backups",
 		"sync_on_eject":  true,
-		"keep_snapshots": 2,
+		"keep_snapshots": 1,
 		"enabled":        true,
 	})
 
@@ -246,7 +247,7 @@ func TestCloudSyncPostEjectBackupRestoreAndRetention(t *testing.T) {
 	}
 
 	// Attach write & cleanly release -> verify post-eject auto-sync triggers & snapshot pruning keeps <= 2!
-	e.expect(201, e.admin, "POST", "/api/v1/drives/"+driveID+"/snapshots", nil)
+	manual := e.expect(201, e.admin, "POST", "/api/v1/drives/"+driveID+"/snapshots", nil)
 	s1, _ := e.attach(e.admin, driveID, "dj-mac", 201)
 	e.expect(200, e.admin, "POST", "/api/v1/sessions/"+s1.sid+"/release", map[string]any{"clean": true})
 
@@ -270,8 +271,21 @@ func TestCloudSyncPostEjectBackupRestoreAndRetention(t *testing.T) {
 		t.Fatal("post-eject auto-sync did not succeed")
 	}
 	snaps := e.expect(200, e.admin, "GET", "/api/v1/drives/"+driveID+"/snapshots", nil)["_list"].([]any)
-	if len(snaps) > 2 {
-		t.Fatalf("snapshot retention should prune to <= 2, got %d", len(snaps))
+	syncSnaps, manualKept := 0, false
+	for _, item := range snaps {
+		sm := item.(map[string]any)
+		if strings.HasPrefix(sm["reason"].(string), "automatic: cloud sync") {
+			syncSnaps++
+		}
+		if sm["id"] == manual["id"] {
+			manualKept = true
+		}
+	}
+	if syncSnaps != 1 {
+		t.Fatalf("retention should keep exactly 1 cloud-sync snapshot, got %d", syncSnaps)
+	}
+	if !manualKept {
+		t.Fatal("retention must never delete a manual snapshot")
 	}
 }
 
@@ -406,7 +420,20 @@ func TestWebhooksOIDCAndRedactedDiagnostics(t *testing.T) {
 	}
 
 	// Follow start -> IdP -> callback stopping before final loopback redirect.
+	// Without the state cookie set by /start, the callback must be refused.
+	cookieless := &http.Client{}
+	rBad, err := cookieless.Get(e.api.URL + "/api/v1/auth/oidc/" + oidcID + "/start?redirect_to=" + url.QueryEscape("http://127.0.0.1:43210/cb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rBad.Body.Close()
+	if rBad.StatusCode != 400 {
+		t.Fatalf("callback without the browser-bound state cookie: status %d, want 400", rBad.StatusCode)
+	}
+
+	jar, _ := cookiejar.New(nil)
 	noRedirectFinal := &http.Client{
+		Jar: jar,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if strings.HasPrefix(req.URL.String(), "http://127.0.0.1:43210/") || strings.HasPrefix(req.URL.Fragment, "oidc_token=") {
 				return http.ErrUseLastResponse

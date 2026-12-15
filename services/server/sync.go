@@ -414,7 +414,7 @@ func (a *App) runSyncJob(ctx context.Context, jobID string) {
 	var snap *store.Snapshot
 	err = a.exclusive(ctx, job.DriveID, "sync", func(d *store.Drive) error {
 		var serr error
-		snap, serr = a.snapshotLocked(ctx, d, "automatic: cloud sync ("+job.Trigger+")")
+		snap, serr = a.snapshotLocked(ctx, d, cloudSyncSnapshotReason+" ("+job.Trigger+")")
 		return serr
 	})
 	if err != nil {
@@ -466,12 +466,25 @@ func (a *App) runSyncJob(ctx context.Context, jobID string) {
 	finish(nil)
 }
 
+// cloudSyncSnapshotReason prefixes the reason of snapshots taken by cloud sync;
+// retention only ever prunes those. Manual snapshots and the safety snapshots
+// taken before a restore or format are the user's to delete.
+const cloudSyncSnapshotReason = "automatic: cloud sync"
+
 func (a *App) pruneSnapshots(ctx context.Context, driveID string, keep int) {
 	snaps, err := a.db.ListSnapshots(ctx, driveID)
-	if err != nil || len(snaps) <= keep {
+	if err != nil {
 		return
 	}
-	for _, s := range snaps[keep:] {
+	kept := 0
+	for _, s := range snaps { // newest first
+		if !strings.HasPrefix(s.Reason, cloudSyncSnapshotReason) {
+			continue
+		}
+		if kept < keep {
+			kept++
+			continue
+		}
 		_ = os.Remove(s.Path)
 		_ = a.db.DeleteSnapshot(ctx, s.ID)
 	}

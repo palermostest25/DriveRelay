@@ -38,18 +38,36 @@ func NewRclone(cfg Config) (*RcloneProvider, error) {
 		bin:        bin,
 		remoteName: rName,
 		remoteType: rType,
-		basePath:   cleanKey(cfg.RclonePath),
+		basePath:   rcloneBasePath(cfg.RclonePath),
 		params:     cfg.RcloneParams,
 	}, nil
 }
 
 func (r *RcloneProvider) Kind() string { return "rclone" }
 
+// rcloneBasePath normalises the configured folder but keeps a leading "/":
+// for local, SFTP and SMB remotes "/srv/x" and "srv/x" are different places.
+func rcloneBasePath(p string) string {
+	p = strings.TrimSpace(strings.ReplaceAll(p, "\\", "/"))
+	abs := strings.HasPrefix(p, "/")
+	p = cleanKey(p)
+	if abs {
+		return "/" + p
+	}
+	return p
+}
+
+// rcloneNotFound reports whether rclone's output means the object or folder is absent.
+func rcloneNotFound(out []byte) bool {
+	s := strings.ToLower(string(out))
+	return strings.Contains(s, "not found") || strings.Contains(s, "doesn't exist") || strings.Contains(s, "no such file")
+}
+
 func (r *RcloneProvider) remoteSpec(key string) string {
 	k := cleanKey(key)
 	full := r.basePath
 	if k != "" {
-		if full != "" {
+		if full != "" && full != "/" {
 			full += "/" + k
 		} else {
 			full = k
@@ -78,6 +96,11 @@ func (r *RcloneProvider) cmd(ctx context.Context, args ...string) *exec.Cmd {
 }
 
 func (r *RcloneProvider) Test(ctx context.Context) error {
+	// A brand-new destination folder is fine: create it (no-op on bucket-less
+	// remotes), then prove we can list it with these credentials.
+	if out, err := r.cmd(ctx, "mkdir", r.remoteSpec("")).CombinedOutput(); err != nil {
+		return fmt.Errorf("rclone test failed: %s", strings.TrimSpace(string(out)))
+	}
 	c := r.cmd(ctx, "lsf", "--max-depth", "1", r.remoteSpec(""))
 	out, err := c.CombinedOutput()
 	if err != nil {
@@ -129,19 +152,24 @@ func (r *RcloneProvider) Exists(ctx context.Context, key string) (bool, error) {
 	c := r.cmd(ctx, "lsjson", "--stat", r.remoteSpec(key))
 	out, err := c.CombinedOutput()
 	if err != nil {
-		if strings.Contains(strings.ToLower(string(out)), "not found") || strings.Contains(strings.ToLower(string(out)), "doesn't exist") {
+		if rcloneNotFound(out) {
 			return false, nil
 		}
-		return false, nil
+		return false, fmt.Errorf("rclone lsjson %s: %s", key, strings.TrimSpace(string(out)))
 	}
 	return true, nil
 }
 
 func (r *RcloneProvider) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
 	c := r.cmd(ctx, "lsjson", "--recursive", "--files-only", r.remoteSpec(prefix))
+	var stderr bytes.Buffer
+	c.Stderr = &stderr
 	out, err := c.Output()
 	if err != nil {
-		return nil, nil
+		if rcloneNotFound(stderr.Bytes()) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("rclone lsjson %s: %s", prefix, strings.TrimSpace(stderr.String()))
 	}
 	var items []struct {
 		Path string `json:"Path"`
@@ -165,7 +193,7 @@ func (r *RcloneProvider) List(ctx context.Context, prefix string) ([]ObjectInfo,
 func (r *RcloneProvider) Delete(ctx context.Context, key string) error {
 	c := r.cmd(ctx, "deletefile", r.remoteSpec(key))
 	out, err := c.CombinedOutput()
-	if err != nil && !strings.Contains(strings.ToLower(string(out)), "not found") {
+	if err != nil && !rcloneNotFound(out) {
 		return fmt.Errorf("rclone deletefile %s: %s", key, strings.TrimSpace(string(out)))
 	}
 	return nil

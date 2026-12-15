@@ -75,26 +75,39 @@ func (s *S3Provider) fullKey(key string) string {
 	return s.prefix + "/" + k
 }
 
+// objectURL addresses one object. Each path segment is encoded the way SigV4
+// expects (everything but A-Z a-z 0-9 - . _ ~), and RawPath carries that exact
+// encoding so the bytes sent match the canonical request that was signed.
 func (s *S3Provider) objectURL(key string, query url.Values) (string, error) {
+	return s.buildURL(s.fullKey(key), query)
+}
+
+// bucketURL addresses the bucket itself (ListObjectsV2); the configured prefix
+// goes in the "prefix" query parameter, never in the path.
+func (s *S3Provider) bucketURL(query url.Values) (string, error) {
+	return s.buildURL("", query)
+}
+
+func (s *S3Provider) buildURL(k string, query url.Values) (string, error) {
 	u, err := url.Parse(s.endpoint)
 	if err != nil {
 		return "", err
 	}
-	k := s.fullKey(key)
+	var segs []string
 	if s.pathStyle {
-		p := "/" + s.bucket
-		if k != "" {
-			p += "/" + k
-		}
-		u.Path = p
+		segs = append(segs, s.bucket)
 	} else {
 		u.Host = s.bucket + "." + u.Host
-		if k != "" {
-			u.Path = "/" + k
-		} else {
-			u.Path = "/"
-		}
 	}
+	if k != "" {
+		segs = append(segs, strings.Split(k, "/")...)
+	}
+	raw := make([]string, len(segs))
+	for i, seg := range segs {
+		raw[i] = awsURIEncode(seg)
+	}
+	u.Path = "/" + strings.Join(segs, "/")
+	u.RawPath = "/" + strings.Join(raw, "/")
 	if len(query) > 0 {
 		u.RawQuery = query.Encode()
 	}
@@ -184,7 +197,7 @@ func (s *S3Provider) Test(ctx context.Context) error {
 	if s.prefix != "" {
 		q.Set("prefix", s.prefix+"/")
 	}
-	u, err := s.objectURL("", q)
+	u, err := s.bucketURL(q)
 	if err != nil {
 		return err
 	}
@@ -271,14 +284,16 @@ func (s *S3Provider) List(ctx context.Context, prefix string) ([]ObjectInfo, err
 	fullPref := s.fullKey(prefix)
 	token := ""
 	for {
-		q := url.Values{"list-type": {"2"}}
+		// Ask for URL-encoded keys: raw XML cannot carry every byte a key may hold,
+		// and some S3 servers encode listings whether or not they are asked.
+		q := url.Values{"list-type": {"2"}, "encoding-type": {"url"}}
 		if fullPref != "" {
 			q.Set("prefix", fullPref)
 		}
 		if token != "" {
 			q.Set("continuation-token", token)
 		}
-		u, err := s.objectURL("", q)
+		u, err := s.bucketURL(q)
 		if err != nil {
 			return nil, err
 		}
@@ -300,6 +315,9 @@ func (s *S3Provider) List(ctx context.Context, prefix string) ([]ObjectInfo, err
 		}
 		for _, c := range res.Contents {
 			k := c.Key
+			if dec, err := url.QueryUnescape(k); err == nil {
+				k = dec
+			}
 			if s.prefix != "" {
 				k = strings.TrimPrefix(k, s.prefix+"/")
 			}

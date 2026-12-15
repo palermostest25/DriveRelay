@@ -17,7 +17,21 @@ jobs:
           cache: true
       - run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
       - run: go vet ./...
+      - name: Start S3 and WebDAV test servers (rclone, same version as the image)
+        run: |
+          V=v1.68.2
+          mkdir -p "$RUNNER_TEMP/rclone" "$RUNNER_TEMP/s3/drtest" "$RUNNER_TEMP/dav/sub" && cd "$RUNNER_TEMP/rclone"
+          curl -fsSLO "https://downloads.rclone.org/$V/rclone-$V-linux-amd64.zip"
+          curl -fsSL "https://downloads.rclone.org/$V/SHA256SUMS" | grep " rclone-$V-linux-amd64.zip$" | sha256sum -c -
+          unzip -qj "rclone-$V-linux-amd64.zip" "rclone-$V-linux-amd64/rclone" && sudo install rclone /usr/local/bin/rclone
+          (rclone serve s3 --addr 127.0.0.1:19000 --auth-key ci-key,ci-secret "$RUNNER_TEMP/s3" >"$RUNNER_TEMP/s3.log" 2>&1 &)
+          (rclone serve webdav --addr 127.0.0.1:19001 --user dav --pass ci-dav "$RUNNER_TEMP/dav" >"$RUNNER_TEMP/dav.log" 2>&1 &)
+          for i in $(seq 1 50); do curl -s -o /dev/null 127.0.0.1:19000 && curl -s -o /dev/null 127.0.0.1:19001 && break; sleep 0.2; done
+          echo 'DRIVERELAY_TEST_S3={"endpoint":"http://127.0.0.1:19000","region":"us-east-1","bucket":"drtest","prefix":"ci/a b+c","access_key_id":"ci-key","secret_access_key":"ci-secret","path_style":true}' >> "$GITHUB_ENV"
+          echo 'DRIVERELAY_TEST_WEBDAV={"url":"http://127.0.0.1:19001/sub","prefix":"drive relay","username":"dav","password":"ci-dav"}' >> "$GITHUB_ENV"
       - run: go test -race -count=1 ./...
+      - name: Provider conformance must have exercised every backend
+        run: go test -count=1 -run TestProviderConformance -v ./packages/storage/providers/ | tee conf.log && for b in local rclone s3 webdav; do grep -q -- "--- PASS: TestProviderConformance/$b" conf.log; done
       - name: Cross-build (linux arm64, darwin arm64 CLI)
         run: |
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build ./services/server ./cli/driverelay

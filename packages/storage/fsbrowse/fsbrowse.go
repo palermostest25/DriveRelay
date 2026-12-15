@@ -75,7 +75,8 @@ func Open(imagePath string) (*FS, error) {
 	if bytes.Equal(bs[3:11], []byte("EXFAT   ")) {
 		bpsShift := bs[108]
 		spcShift := bs[109]
-		if bpsShift != 9 || spcShift > 20 {
+		// exFAT caps clusters at 32 MiB (bps+spc shift <= 25); larger values are hostile.
+		if bpsShift != 9 || spcShift > 16 {
 			f.Close()
 			return nil, ErrUnsupportedFS
 		}
@@ -322,11 +323,15 @@ func (fs *FS) Stat(p string) (*Entry, error) {
 
 // Walk recursively visits every file and directory starting from root.
 func (fs *FS) Walk(fn func(Entry) error) error {
+	// A crafted image can point a subdirectory back at an ancestor (or at itself
+	// many times); visit each directory cluster once so the walk stays linear.
+	seen := map[uint32]bool{}
 	var walk func(dir Entry, depth int) error
 	walk = func(dir Entry, depth int) error {
-		if depth > 64 {
+		if depth > 64 || seen[dir.firstCluster] {
 			return nil
 		}
+		seen[dir.firstCluster] = true
 		entries, err := fs.readDir(dir)
 		if err != nil {
 			return err

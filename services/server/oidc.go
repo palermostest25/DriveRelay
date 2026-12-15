@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -21,6 +22,8 @@ import (
 
 	"github.com/palermostest25/DriveRelay/packages/store"
 )
+
+const oidcStateCookie = "driverelay_oidc_state"
 
 type oidcAuthState struct {
 	ProviderID  string
@@ -179,6 +182,13 @@ func (a *App) oidcStart(w http.ResponseWriter, r *http.Request) {
 	}
 	a.oidcMu.Unlock()
 
+	// Bind the state to this browser so a callback URL captured from someone
+	// else's sign-in cannot log a victim into the attacker's account (login CSRF).
+	http.SetCookie(w, &http.Cookie{
+		Name: oidcStateCookie, Value: stateTok, Path: "/api/v1/auth/oidc/",
+		MaxAge: 600, HttpOnly: true, Secure: scheme == "https", SameSite: http.SameSiteLaxMode,
+	})
+
 	authU, err := url.Parse(disc.AuthEndpoint)
 	if err != nil {
 		writeErr(w, 502, "invalid authorization_endpoint")
@@ -204,6 +214,12 @@ func (a *App) oidcCallback(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "OIDC sign-in cancelled or failed: "+errParam)
 		return
 	}
+	c, cerr := r.Cookie(oidcStateCookie)
+	if cerr != nil || stateTok == "" || subtle.ConstantTimeCompare([]byte(c.Value), []byte(stateTok)) != 1 {
+		writeErr(w, 400, "OIDC sign-in must finish in the browser that started it")
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: oidcStateCookie, Value: "", Path: "/api/v1/auth/oidc/", MaxAge: -1, HttpOnly: true})
 	a.oidcMu.Lock()
 	st, ok := a.oidcStates[stateTok]
 	delete(a.oidcStates, stateTok)

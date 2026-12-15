@@ -178,47 +178,84 @@ func (w *WebDAVProvider) Exists(ctx context.Context, key string) (bool, error) {
 
 type davMultistatus struct {
 	Responses []struct {
-		Href string `xml:"href"`
-		Prop struct {
-			Size int64 `xml:"prop>getcontentlength"`
+		Href     string `xml:"href"`
+		Propstat []struct {
+			Size       int64     `xml:"prop>getcontentlength"`
+			Collection *struct{} `xml:"prop>resourcetype>collection"`
 		} `xml:"propstat"`
 	} `xml:"response"`
 }
 
+// List returns every object under prefix, recursively. It walks with Depth: 1
+// PROPFINDs because many servers (Nextcloud, nginx, IIS) refuse Depth: infinity.
 func (w *WebDAVProvider) List(ctx context.Context, prefix string) ([]ObjectInfo, error) {
-	resp, err := w.do(ctx, "PROPFIND", w.keyURL(prefix), nil, map[string]string{"Depth": "1"})
+	baseParsed, err := url.Parse(w.baseURL)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound {
-		return nil, nil
+	root := strings.TrimRight(baseParsed.Path, "/")
+	if w.prefix != "" {
+		root += "/" + w.prefix
 	}
-	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("webdav PROPFIND failed (HTTP %d)", resp.StatusCode)
-	}
-	var ms davMultistatus
-	if err := xml.NewDecoder(resp.Body).Decode(&ms); err != nil {
-		return nil, err
-	}
-	baseParsed, _ := url.Parse(w.baseURL)
-	basePath := strings.TrimRight(baseParsed.Path, "/")
 	var out []ObjectInfo
-	for _, r := range ms.Responses {
-		if strings.HasSuffix(r.Href, "/") {
+	seen := map[string]bool{}
+	queue := []string{cleanKey(prefix)}
+	for len(queue) > 0 && len(seen) < 100000 {
+		dir := queue[0]
+		queue = queue[1:]
+		if seen[dir] {
 			continue
 		}
-		h, err := url.PathUnescape(r.Href)
+		seen[dir] = true
+		target := w.keyURL(dir)
+		if !strings.HasSuffix(target, "/") {
+			target += "/"
+		}
+		resp, err := w.do(ctx, "PROPFIND", target, nil, map[string]string{"Depth": "1"})
 		if err != nil {
-			h = r.Href
+			return nil, err
 		}
-		k := strings.TrimPrefix(h, basePath+"/")
-		if w.prefix != "" {
-			k = strings.TrimPrefix(k, w.prefix+"/")
+		if resp.StatusCode == http.StatusNotFound {
+			resp.Body.Close()
+			continue
 		}
-		k = cleanKey(k)
-		if k != "" {
-			out = append(out, ObjectInfo{Key: k, Size: r.Prop.Size})
+		if resp.StatusCode >= 400 {
+			resp.Body.Close()
+			return nil, fmt.Errorf("webdav PROPFIND %s failed (HTTP %d)", dir, resp.StatusCode)
+		}
+		var ms davMultistatus
+		err = xml.NewDecoder(resp.Body).Decode(&ms)
+		resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range ms.Responses {
+			hp := r.Href
+			if u, err := url.Parse(r.Href); err == nil {
+				hp = u.Path // absolute hrefs ("http://host/dav/x") and paths both work
+			}
+			if !strings.HasPrefix(hp, root+"/") && hp != root {
+				continue
+			}
+			key := cleanKey(strings.TrimPrefix(hp, root))
+			isDir := strings.HasSuffix(hp, "/")
+			var size int64
+			for _, ps := range r.Propstat {
+				if ps.Collection != nil {
+					isDir = true
+				}
+				if ps.Size > 0 {
+					size = ps.Size
+				}
+			}
+			if key == dir || key == "" {
+				continue // the collection itself
+			}
+			if isDir {
+				queue = append(queue, key)
+			} else {
+				out = append(out, ObjectInfo{Key: key, Size: size})
+			}
 		}
 	}
 	return out, nil

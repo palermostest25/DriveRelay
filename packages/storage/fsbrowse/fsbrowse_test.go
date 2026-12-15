@@ -125,3 +125,55 @@ func TestBrowseAndReadFileExFAT(t *testing.T) {
 		t.Fatalf("payload mismatch: got %q want %q", got.String(), string(payload))
 	}
 }
+
+// A hostile image whose root holds several subdirectories that all point back at
+// the root cluster must not make Walk explode (8^64 visits without cycle checks).
+func TestWalkTerminatesOnDirectoryCycles(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "cycle.img")
+	if err := diskimage.Create(p, diskimage.CreateOptions{
+		SizeBytes:       128 << 20,
+		PartitionScheme: diskimage.SchemeMBR,
+		Filesystem:      diskimage.FSFAT32,
+		Label:           "CYCLE",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fs, err := Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootOff := fs.clusterOff(fs.rootClus)
+	root := fs.rootClus
+	fs.Close()
+
+	block := make([]byte, 8*32)
+	for i := 0; i < 8; i++ {
+		e := block[i*32 : (i+1)*32]
+		copy(e[0:11], []byte("LOOP"+string(rune('0'+i))+"      "))
+		e[11] = 0x10 // directory
+		binary.LittleEndian.PutUint16(e[20:22], uint16(root>>16))
+		binary.LittleEndian.PutUint16(e[26:28], uint16(root))
+	}
+	f, err := os.OpenFile(p, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Skip the volume-label entry the formatter writes at offset 0.
+	if _, err := f.WriteAt(block, rootOff+32); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+
+	fs, err = Open(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fs.Close()
+	visits := 0
+	if err := fs.Walk(func(Entry) error { visits++; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if visits != 8 {
+		t.Fatalf("expected each root entry once (8 visits), got %d", visits)
+	}
+}

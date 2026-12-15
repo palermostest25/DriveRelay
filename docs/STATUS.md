@@ -1,6 +1,6 @@
 # Project Status
 
-Last updated: 2026-12-15. This file separates what has been **verified by running it** from what is only **written**, and from what is **not started**. Update it whenever that changes.
+Last updated: 2026-12-15 (v0.2.0). This file separates what has been **verified by running it** from what is only **written**, and from what is **not started**. Update it whenever that changes.
 
 ## Verified (executed, results recorded)
 
@@ -8,57 +8,52 @@ Last updated: 2026-12-15. This file separates what has been **verified by runnin
 |---|---|
 | Userspace USB/IP server + USB Bulk-Only + SCSI (SBC) engine accepted by the **Linux kernel** USB/IP client; correct descriptors, removable bit, stable serial | `docs/poc-results/userspace-go.txt` |
 | Kernel `usbip-vudc` + ConfigFS gadget also works, but is ~24x slower in the same test; kept as a fallback only | `docs/poc-results/linux-vudc.txt` |
-| FAT32/MBR image builder output is accepted by Linux, `fsck.vfat` and `mkfs.vfat`-compatible tooling | PoC logs; `diskimage` tests |
-| `diskimage.Inspect` agrees with `fsck.vfat` on kernel-written images (cluster counts, used clusters) | manual run on the VM, recorded in `POC_RESULTS.md` |
 | Exclusive write lease, monotonic fencing epochs, expiry-fences-instead-of-transfers, durable epoch across restart, 32-way concurrent acquire | `packages/lease` tests (`go test -race`) |
-| API: auth, roles, per-drive permissions, login rate limit, token revoke, snapshot / restore / clone / format / archive, corrupt-snapshot refusal, restart fencing, tunnel handshake and takeover, lease kept alive by an attached tunnel | `services/server/server_test.go` (`go test -race`) |
+| API: auth, roles, per-drive permissions, login rate limit, token revoke, snapshot / restore / clone / format / archive, corrupt-snapshot refusal, restart fencing, tunnel handshake and takeover, lease kept alive by an attached tunnel | `services/server/server_test.go` |
 | Whole stack on a Debian VM: kernel `usbip` -> CLI bridge -> TLS 1.3 tunnel -> server -> image; write, detach, reattach, fsck, checksums, competing client refused, `kill -9` crash fenced, recover, check | `scripts/e2e-linux-stack.sh`, 15/15, `docs/poc-results/e2e-linux-stack.txt` |
+| Disk images: FAT32 and exFAT on MBR or GPT, plus raw (unformatted), from 64 MiB to 4 TiB GPT+exFAT; inspection detects dirty volumes, FAT mismatches and bad exFAT boot checksums; identity patching | `packages/storage/diskimage` tests; FAT32 output also checked with `fsck.vfat` on the VM |
+| **macOS 26 Apple Silicon, shipped DMG:** bundled signed USB component attaches the drive as external removable USB storage; FAT32+MBR and **exFAT+GPT** volumes mount, accept writes, and persist across reconnect; **read-only attach** mounts write-protected and rejects writes; DiskArbitration/IOKit eject refuses a busy volume and ejects an idle one; the server's file browser reads back a file macOS wrote to exFAT | macOS CI run `49511976900` (`apps/macos/scripts/smoke-bundled-usbip.py`), `docs/poc-results/macos-bundled.txt` |
+| macOS self-updater: rejects a DMG whose SHA-256 does not match, accepts the real DMG, verifies the nested signed USB component, and atomically replaces the installed app | same run, `apps/macos/scripts/smoke-updater.py` + `testLiveUpdaterDownloadVerifyAndInstall` |
+| Bundled USB component keeps its original signature, profile, entitlement and notarisation ticket through signing and DMG installation (including paths with spaces); a tampered copy is rejected | same run, `check-dmg.sh` + `testPackagedComponentSignatureAndTamperRejection` |
+| Cloud backends: one contract test (put/get/overwrite/exists/recursive list/delete, special characters in keys and prefixes, incremental image backup + byte-identical restore) passes against `local`, `rclone`, an S3 server (SigV4-authenticated `rclone serve s3`) and a WebDAV server (`rclone serve webdav`) | `packages/storage/providers/conformance_test.go`, run in CI |
+| Cloud sync: manual and post-eject sync, deduplicated incremental upload, cloud restore, retention that prunes only sync-created snapshots | `services/server/features_test.go` |
+| OIDC sign-in end to end against a test IdP (discovery, PKCE, ES256 JWKS, nonce, browser-bound state, auto-provisioning); webhooks (HMAC signature, delivery log); diagnostics bundle contains no plaintext secrets | `services/server/features_test.go` |
+| File browser survives hostile images (directory cycles, oversized clusters) | `packages/storage/fsbrowse` tests |
+| Docker: image builds (with rclone); standalone `compose.yaml` (read-only, all caps dropped, named volume) starts, logs in, creates FAT32 and exFAT/GPT drives, speaks TLS 1.3 on the data port, keeps data across a restart | CI `docker` job |
 | Debian installer is idempotent and upgrades in place without touching data or config | run on the VM |
-| Bundled macOS USB component: original signature/profile/ticket preserved through signing and DMG installation; relocated paths with spaces; tampered resource rejected | macOS CI run `49497807667`, 12 Swift tests pass, `docs/poc-results/macos-bundled.txt` |
-| macOS 26 Apple Silicon: shipped engine + bundled component enumerates as external removable USB storage; stable serial in IORegistry; native IOKit `Ejector` refuses busy volumes (`.busy`) and cleanly ejects idle volumes (`.ejected`); file write, clean lease release, reconnect and persistence | Same CI run (`49497807667`); `apps/macos/scripts/smoke-bundled-usbip.py` + `testLiveEjectorOnMountedDrive`, 256 MiB FAT32/MBR test disk, two cycles |
 
 ## Written but NOT verified
 
-- **The Mac app UI at runtime.** The universal app compiles and all 12 Swift tests pass on a GitHub macOS runner (including live IOKit `Ejector` busy-refusal and clean ejection against the mounted virtual USB disk). The packaged Go engine and bundled USB component have been exercised on macOS with real attachment, writes, app-managed ejection, and reconnect persistence. The interactive SwiftUI window/menu-bar controls, Keychain prompts, notifications, and launch at login have not been exercised by a person.
-- **Other macOS configurations.** Runtime tests used the GitHub macOS 26 Apple Silicon runner over loopback, with a 256 MiB test drive. Intel runtime, older supported macOS releases, an 8 GiB Mac test, remote networks and comparison with a physical USB stick remain untested.
-- **rekordbox compatibility.** Not tested at all. `docs/REKORDBOX_CHECKLIST.md` is the manual test plan. Do not assume it works.
-- Web UI (`services/server/web`): JavaScript parses, assets are embedded and served, but it has **not been opened in a browser**. Expect rough edges.
-- SSE event stream, `/metrics`, image download endpoint: implemented, no automated test.
-- Signing and notarisation steps in `build-dmg.sh` / `release.yml`: written, never run (no Apple credentials). Builds are ad-hoc signed.
+- **The Mac app UI by a person.** Everything above runs headless on a CI Mac. The SwiftUI windows and menu, Keychain prompts, notifications, launch at login, OIDC sign-in from the app, and the physical USB replicator UI have not been clicked through by a person. The replicator's copy/verify/mirror logic and its safety filter (never targets internal disks or DriveRelay's own drives) are unit-tested only.
+- **rekordbox and DJ hardware.** Not tested at all. `docs/REKORDBOX_CHECKLIST.md` is the manual test plan. Do not assume it works.
+- **Other macOS setups.** Runtime tests used macOS 26 on Apple Silicon over loopback with small drives. Intel, macOS 13-15, real networks and large drives are untested.
+- **Real cloud services.** The S3 client is tested against an S3-compatible test server, not AWS, MinIO, R2 or B2. Virtual-hosted bucket addressing is untested (path-style is). Google Drive, OneDrive and Dropbox go through rclone, whose OAuth setup has not been tried.
+- **Real identity providers.** OIDC is tested against a local test IdP, not Google, Microsoft, Authentik or Keycloak.
+- **Web console in a browser.** The JavaScript parses and the API calls behind it are tested, but nobody has used the pages in a browser. Expect rough edges.
+- Signing and notarisation in `build-dmg.sh` / `release.yml`: written, never run (no Apple credentials). Releases are ad-hoc signed.
 
-| Docker: image builds; `compose.yaml` stack (read-only, all caps dropped, named volume) starts, serves the web console, logs in, creates a drive, speaks TLS 1.3 on the data port, and keeps data across a restart | CI `docker` job |
-| macOS: universal app + DMG build, `hdiutil verify` valid, Swift unit tests pass, embedded engine runs | CI `macOS app` job |
-| `connect` always releases the lease it took (clean if the USB side never started, unclean on lost lease or emergency signal) | `cli/driverelay` tests |
+## Known limitations
 
-## Known limitations of what exists
-
-- **Self-updater on macOS.** The app checks GitHub Releases automatically every 6 hours (with optional automatic installation when idle — never while a virtual drive is connected), downloads the release DMG and `.dmg.sha256`, verifies the SHA-256 digest, verifies the staged bundle's signature, bundle ID, team ID (when Developer ID signed), and nested `usbip.app` signature + USB entitlement, then atomically replaces `DriveRelay.app` and relaunches. First launch of an ad-hoc signed update may still trigger Gatekeeper until Developer ID notarisation secrets are configured.
-- **USB component distribution.** The DMG now embeds the original signed `usbip.app` unchanged and uses it automatically. Upstream still publishes no redistribution licence; permission for public distribution remains unresolved. See `THIRD_PARTY.md`.
-- **Unnotarised builds** trigger Gatekeeper until a Developer ID certificate and notarisation credentials are added as repository secrets (`MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`, `MACOS_SIGN_IDENTITY`, `NOTARY_APPLE_ID`, `NOTARY_TEAM_ID`, `NOTARY_PASSWORD`).
-
-- **Single-writer attach only.** There is no read-only attach and no safe read-only file browsing while a drive is attached. Browsing a free drive's files from the web is not implemented.
-- **The filesystem "check" is structural**, not an fsck: MBR/boot sector sanity, both FAT copies identical, clean-shutdown bit, cluster accounting. It does not walk directories or cluster chains. After an unclean session, run a real `fsck.vfat` on a Linux host if the data matters.
-- **Write cache.** The device advertises a write cache. Acknowledged writes live in the server's page cache until the host sends `SYNCHRONIZE CACHE` or the drive is released. A server power loss in that window can lose acknowledged writes. No write-through mode yet.
-- **Lease expiry is deliberately strict.** If the client loses the network for longer than the lease TTL (45 s) while detached from the data plane, the drive is fenced and an administrator must Recover + Check. While a USB session is attached, the tunnel itself vouches for the lease.
-- **Server restart fences attached drives** (the in-memory data plane is gone). Eject first when upgrading.
-- **USB IDs.** VID:PID `1209:735c` is a placeholder from the shared pid.codes space, not a registered allocation. Register a PID before public release.
-- The data-plane TLS certificate is self-signed and pinned by fingerprint returned from the (HTTPS) API. Run the API behind HTTPS, otherwise the pin can be tampered with in transit.
-- FAT32 only (up to just under 2 TiB). No exFAT.
-- Passwords: bcrypt. No password-reset flow; an admin can create a new user, or edit the database.
+- **Unnotarised builds** trigger Gatekeeper: right-click > Open the first time, and again after a self-update. Add `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`, `MACOS_SIGN_IDENTITY`, `NOTARY_APPLE_ID`, `NOTARY_TEAM_ID` and `NOTARY_PASSWORD` as repository secrets to sign and notarise.
+- **USB component distribution.** The DMG embeds the original signed `usbip.app` unchanged. Upstream publishes no redistribution licence; see `THIRD_PARTY.md`.
+- **Write cache.** By default the device advertises a write cache: acknowledged writes reach disk on `SYNCHRONIZE CACHE` or release. Turn on **write-through** per drive to fsync every write before acknowledging it (slower).
+- **Filesystem check is structural**, not a full fsck: boot sectors, FAT copies or exFAT checksums, the clean-shutdown flag, cluster accounting. It does not walk every directory. After an unclean session run a real `fsck` if the data matters.
+- **Lease expiry is deliberately strict.** A client that loses the network for longer than the lease TTL (45 s) while not attached gets its drive fenced; an admin must Recover + Check. While a USB session is attached, the tunnel itself keeps the lease alive.
+- **Server restart fences attached drives.** Eject first when upgrading.
+- **USB IDs.** VID:PID `1209:735c` is a placeholder in the shared pid.codes space, not a registered allocation. Drives can override VID/PID per drive.
+- **Older CDJs** need FAT32 + MBR (the `dj` profile default). exFAT works on CDJ-3000 / XDJ-AZ / OPUS-QUAD class hardware; GPT is for computers only.
+- The data-plane TLS certificate is self-signed and pinned by a fingerprint the API returns. Run the API behind HTTPS so the pin can't be tampered with in transit.
+- No password-reset flow; an admin can create a new user.
 
 ## Not started
 
-- Apple signing/notarisation, DiskArbitration-based (rather than `diskutil`) eject, an app icon.
-- Storage providers and cloud sync (local-only today): rclone integration, S3/MinIO, SMB, NFS, WebDAV, SFTP, Google Drive, OneDrive, Dropbox; sync queue, retries, bandwidth limits, changed-block tracking, remote/incremental backups, retention policies, scheduled snapshots.
-- OIDC / Google sign-in, webhooks.
-- Physical USB replication and import from physical devices, disk image import, resize, exFAT.
-- Offline mode.
-- Diagnostic bundle export, structured per-session log search, benchmark suite over a real network, power-loss testing, multi-user soak tests.
-- Windows/Linux desktop clients (the Go CLI cross-compiles, but `connect` has only been run on Linux).
+- Windows and Linux desktop apps (the Go CLI cross-compiles; `connect` has run on Linux and macOS).
+- Offline mode, drive resize, power-loss and multi-user soak testing, benchmarks over a real WAN.
 
 ## Decisions needed from the owner
 
-1. **A personal Mac and rekordbox session** to exercise the native UI and the rekordbox checklist. The USB mechanism is confirmed on the hosted Apple Silicon Mac, but rekordbox compatibility is still unproven.
-2. **Upstream redistribution permission:** no licence or explicit grant was found when rechecking the source tree, Cargo metadata and release notes. The bundled component retains upstream notices and signing. See `THIRD_PARTY.md`.
-3. Permission to deploy the container to the Docker host / TrueNAS (nothing has been deployed there).
-4. Product name and USB vendor/product ID plan.
+1. **A personal Mac and a rekordbox session** to run `docs/REKORDBOX_CHECKLIST.md`.
+2. **Upstream redistribution permission** for the bundled USB component (`THIRD_PARTY.md`).
+3. **Apple Developer ID** secrets, if you want notarised builds.
+4. Product name and a registered USB vendor/product ID.
+5. Permission to deploy to the Docker host / TrueNAS (nothing has been deployed there).
