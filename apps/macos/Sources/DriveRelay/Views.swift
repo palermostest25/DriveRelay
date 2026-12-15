@@ -59,9 +59,10 @@ struct DriveRow: View {
             default: Button("Eject") { connection.safeDisconnect() }.buttonStyle(.borderedProminent)
             }
         } else {
+            let allowed = drive.canConnect(clientID: ClientID.value)
             Button("Connect") { model.connect(drive) }
-                .disabled(!drive.canConnect || connection.state.isActive)
-                .help(drive.canConnect ? "Attach as a USB drive" : "This drive can't be connected right now")
+                .disabled(!allowed || connection.state.isActive)
+                .help(allowed ? "Attach as a USB drive" : "This drive can't be connected right now")
         }
     }
 }

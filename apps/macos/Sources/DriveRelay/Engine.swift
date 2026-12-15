@@ -184,7 +184,7 @@ final class ConnectionManager: ObservableObject {
     /// and say so; the connection stays up. Only after the OS has let go do we tell the engine to
     /// detach and release the lease.
     func safeDisconnect() {
-        guard case let .connected(drive, serial, _) = state else { return }
+        guard case let .connected(drive, serial, port) = state else { return }
         state = .ejecting(drive)
         ejectMessage = nil
         log("Ejecting \(drive)…")
@@ -200,11 +200,11 @@ final class ConnectionManager: ObservableObject {
             case .busy(let msg):
                 self.ejectMessage = "Can't eject yet: something is still using the drive.\n\(msg)\nClose the app that has files open (for example rekordbox) and try again."
                 self.log("Eject refused: drive is busy.", error: true)
-                self.state = .connected(drive: drive, serial: serial, port: 0)
+                self.state = .connected(drive: drive, serial: serial, port: port)
             case .failed(let msg):
                 self.ejectMessage = "Eject failed: \(msg)"
                 self.log("Eject failed: \(msg)", error: true)
-                self.state = .connected(drive: drive, serial: serial, port: 0)
+                self.state = .connected(drive: drive, serial: serial, port: port)
             }
         }
     }
@@ -236,6 +236,7 @@ final class ConnectionManager: ObservableObject {
     }
 
     private func notify(_ title: String, _ body: String) {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         let c = UNMutableNotificationContent()
         c.title = title
         c.body = body

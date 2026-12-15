@@ -94,10 +94,41 @@ def main():
                                     output.write("Bundled USB component persistence check\n")
                                     output.flush()
                                     os.fsync(output.fileno())
+                                # Exercise DriveRelay.app's real Swift Ejector on the live USB disk:
+                                # 1) While a process holds an open file on the volume, Ejector must refuse (.busy).
+                                holder = subprocess.Popen(
+                                    ["python3", "-c", "import time; f = open('hold.lock', 'w'); f.write('busy'); f.flush(); time.sleep(60)"],
+                                    cwd=str(mountpoint),
+                                )
+                                try:
+                                    time.sleep(0.5)
+                                    busy_env = dict(os.environ, DRIVERELAY_EJECT_TEST_SERIAL=drive["usb_serial"], DRIVERELAY_EJECT_EXPECT="busy")
+                                    subprocess.run(
+                                        ["swift", "test", "--filter", "testLiveEjectorOnMountedDrive"],
+                                        cwd=str(Path(__file__).resolve().parents[1]),
+                                        env=busy_env,
+                                        check=True,
+                                        timeout=60,
+                                    )
+                                finally:
+                                    holder.terminate()
+                                    holder.wait(timeout=10)
+                                (mountpoint / "hold.lock").unlink(missing_ok=True)
+                                time.sleep(0.5)
+                                # 2) With no open files, DriveRelay.app's Swift Ejector must find & cleanly eject the disk.
+                                eject_env = dict(os.environ, DRIVERELAY_EJECT_TEST_SERIAL=drive["usb_serial"], DRIVERELAY_EJECT_EXPECT="ejected")
+                                subprocess.run(
+                                    ["swift", "test", "--filter", "testLiveEjectorOnMountedDrive"],
+                                    cwd=str(Path(__file__).resolve().parents[1]),
+                                    env=eject_env,
+                                    check=True,
+                                    timeout=60,
+                                )
+                                disk = None
                             else:
                                 assert marker.read_text() == "Bundled USB component persistence check\n"
-                            subprocess.run(["/usr/sbin/diskutil", "eject", disk], check=True, timeout=30)
-                            disk = None
+                                subprocess.run(["/usr/sbin/diskutil", "eject", disk], check=True, timeout=30)
+                                disk = None
                             connection.send_signal(signal.SIGINT)
                             assert connection.wait(timeout=20) == 0, "Engine failed clean release"
                             assert api(f'/api/v1/drives/{drive["id"]}')["lease"]["state"] == "free"

@@ -51,6 +51,10 @@ final class DriveRelayTests: XCTestCase {
         XCTAssertFalse(Version.isNewer("v0.1.0", than: "0.1.0"))
         XCTAssertFalse(Version.isNewer("0.1.0", than: "0.2.0-dev"))
         XCTAssertTrue(Version.isNewer("1.0", than: "0.9.9"))
+        XCTAssertTrue(Version.isNewer("v0.1.0-alpha.3", than: "0.1.0-alpha.2"))
+        XCTAssertTrue(Version.isNewer("v0.1.0-alpha.10", than: "0.1.0-alpha.2"))
+        XCTAssertTrue(Version.isNewer("v0.1.0", than: "0.1.0-alpha.3"))
+        XCTAssertFalse(Version.isNewer("v0.1.0-alpha.2", than: "0.1.0-alpha.2"))
     }
 
     func testDriveDecodingFromServerJSON() throws {
@@ -82,6 +86,62 @@ final class DriveRelayTests: XCTestCase {
         """.data(using: .utf8)!
         let d = JSONDecoder(); d.keyDecodingStrategy = .convertFromSnakeCase
         XCTAssertFalse(try d.decode(Drive.self, from: json).canConnect)
+    }
+
+    func testOwnActiveLeaseCanReconnect() throws {
+        let json = """
+        {"id":"a","name":"x","capacity_bytes":1,"filesystem":"fat32","usb_serial":"S","access":"write","needs_check":false,"lease":{"state":"active","holder_client":"this-mac-1234"}}
+        """.data(using: .utf8)!
+        let d = JSONDecoder(); d.keyDecodingStrategy = .convertFromSnakeCase
+        let drive = try d.decode(Drive.self, from: json)
+        XCTAssertTrue(drive.canConnect(clientID: "this-mac-1234"))
+        XCTAssertFalse(drive.canConnect(clientID: "other-mac-5678"))
+    }
+
+    func testBSDNameDiscoveryBySerialInIORegistry() {
+        let plist: [[String: Any]] = [
+            [
+                "USB Serial Number": "OTHER999",
+                "IORegistryEntryChildren": [
+                    ["BSD Name": "disk9", "Whole": true],
+                ],
+            ],
+            [
+                "USB Serial Number": "1C5E1FCD241F93E1",
+                "IORegistryEntryChildren": [
+                    [
+                        "IORegistryEntryChildren": [
+                            ["BSD Name": "disk7", "Whole": true, "IORegistryEntryChildren": [
+                                ["BSD Name": "disk7s1", "Whole": false],
+                            ]],
+                        ],
+                    ],
+                ],
+            ],
+        ]
+        XCTAssertEqual(Ejector.bsdNames(inIORegistry: plist, serial: "1c5e1fcd241f93e1"), ["disk7"])
+        XCTAssertEqual(Ejector.bsdNames(inIORegistry: plist, serial: "MISSING"), [])
+    }
+
+    func testLiveEjectorOnMountedDrive() throws {
+        guard let serial = ProcessInfo.processInfo.environment["DRIVERELAY_EJECT_TEST_SERIAL"],
+              let expect = ProcessInfo.processInfo.environment["DRIVERELAY_EJECT_EXPECT"] else {
+            throw XCTSkip("Runs against a live virtual USB mount during macOS CI")
+        }
+        let (disks, err) = Ejector.findDisks(serial: serial)
+        XCTAssertNil(err)
+        XCTAssertFalse(disks.isEmpty, "Ejector must find mounted USB whole disk for serial \(serial)")
+        let res = Ejector.eject(serial: serial)
+        switch expect {
+        case "busy":
+            guard case .busy = res else {
+                return XCTFail("Expected .busy while a file is open, got \(res)")
+            }
+        case "ejected":
+            XCTAssertEqual(res, .ejected)
+        default:
+            XCTFail("Unknown DRIVERELAY_EJECT_EXPECT=\(expect)")
+        }
     }
 
     func testBSDNameDiscoveryBySerial() throws {

@@ -81,5 +81,7 @@ jobs:
         run: bash apps/macos/scripts/check-dmg.sh "dist/macos/DriveRelay-${GITHUB_REF_NAME#v}.dmg"
       - uses: softprops/action-gh-release@v2
         with:
-          files: dist/macos/*.dmg
+          files: |
+            dist/macos/*.dmg
+            dist/macos/*.dmg.sha256
           prerelease: ${{ contains(github.ref_name, '-') }}

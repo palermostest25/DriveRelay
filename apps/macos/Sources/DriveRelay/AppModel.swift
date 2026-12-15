@@ -91,15 +91,25 @@ final class AppModel: ObservableObject {
         launchAtLogin = SMAppService.mainApp.status == .enabled
     }
 
-    /// Checks GitHub for a newer release. Updates are installed by downloading the new DMG; there is
-    /// no silent self-update (that needs a Sparkle signing key and a notarised build).
+    /// Checks GitHub for a newer release (falling back to prereleases if no stable release exists yet).
+    /// Updates are installed by downloading the new DMG; silent self-update needs a Sparkle signing key and notarisation.
     func checkForUpdates() async {
-        struct Rel: Decodable { var tag_name: String; var html_url: String }
-        guard let url = URL(string: "https://api.github.com/repos/palermostest25/DriveRelay/releases/latest") else { return }
+        struct Rel: Decodable { var tag_name: String; var html_url: String; var draft: Bool? }
+        guard let latestURL = URL(string: "https://api.github.com/repos/palermostest25/DriveRelay/releases/latest"),
+              let listURL = URL(string: "https://api.github.com/repos/palermostest25/DriveRelay/releases?per_page=10") else { return }
         do {
-            let (data, resp) = try await URLSession.shared.data(from: url)
-            if (resp as? HTTPURLResponse)?.statusCode == 404 { updateMessage = "No releases published yet."; return }
-            let rel = try JSONDecoder().decode(Rel.self, from: data)
+            var rel: Rel?
+            let (data, resp) = try await URLSession.shared.data(from: latestURL)
+            if (resp as? HTTPURLResponse)?.statusCode == 200 {
+                rel = try JSONDecoder().decode(Rel.self, from: data)
+            } else {
+                let (listData, listResp) = try await URLSession.shared.data(from: listURL)
+                if (listResp as? HTTPURLResponse)?.statusCode == 200 {
+                    let all = try JSONDecoder().decode([Rel].self, from: listData)
+                    rel = all.first { $0.draft != true }
+                }
+            }
+            guard let rel else { updateMessage = "No releases published yet."; return }
             let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
             if Version.isNewer(rel.tag_name, than: current) {
                 updateMessage = "Version \(rel.tag_name) is available."
@@ -114,16 +124,31 @@ final class AppModel: ObservableObject {
 }
 
 enum Version {
-    /// Compares dotted numeric versions, ignoring a leading "v" and any pre-release suffix.
+    /// SemVer comparison including prerelease identifiers (e.g. 0.1.0 > 0.1.0-alpha.3 > 0.1.0-alpha.2).
     static func isNewer(_ a: String, than b: String) -> Bool {
-        func parts(_ s: String) -> [Int] {
-            let core = s.drop(while: { $0 == "v" || $0 == "V" }).split(separator: "-").first ?? ""
-            return core.split(separator: ".").map { Int($0) ?? 0 }
+        func parse(_ s: String) -> (core: [Int], pre: [String]) {
+            let trimmed = String(s.drop(while: { $0 == "v" || $0 == "V" }))
+            let parts = trimmed.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+            let core = parts[0].split(separator: ".").map { Int($0) ?? 0 }
+            let pre = parts.count > 1 ? parts[1].split(separator: ".").map(String.init) : []
+            return (core, pre)
         }
-        let x = parts(a), y = parts(b)
-        for i in 0..<max(x.count, y.count) {
-            let l = i < x.count ? x[i] : 0, r = i < y.count ? y[i] : 0
+        let x = parse(a), y = parse(b)
+        for i in 0..<max(x.core.count, y.core.count) {
+            let l = i < x.core.count ? x.core[i] : 0, r = i < y.core.count ? y.core[i] : 0
             if l != r { return l > r }
+        }
+        if x.pre.isEmpty != y.pre.isEmpty {
+            return x.pre.isEmpty // stable beats prerelease of the same core version
+        }
+        for i in 0..<max(x.pre.count, y.pre.count) {
+            if i >= x.pre.count { return false }
+            if i >= y.pre.count { return true }
+            if x.pre[i] == y.pre[i] { continue }
+            if let li = Int(x.pre[i]), let ri = Int(y.pre[i]) {
+                return li > ri
+            }
+            return x.pre[i] > y.pre[i]
         }
         return false
     }

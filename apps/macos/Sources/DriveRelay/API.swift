@@ -20,7 +20,12 @@ struct Drive: Codable, Identifiable, Equatable {
 
     var isFenced: Bool { lease.state == "fenced" }
     var isLeased: Bool { lease.state == "active" }
-    var canConnect: Bool { access == "write" && archivedAt == nil && lease.state == "free" }
+    func canConnect(clientID: String) -> Bool {
+        guard access == "write", archivedAt == nil else { return false }
+        if lease.state == "free" { return true }
+        return lease.state == "active" && lease.holderClient == clientID
+    }
+    var canConnect: Bool { canConnect(clientID: "") }
 }
 
 struct ServerEvent: Codable, Identifiable {

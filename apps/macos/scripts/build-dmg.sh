@@ -97,6 +97,7 @@ fi
 
 echo "==> Verify"
 hdiutil verify "$DMG"
+(cd "$OUT" && shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256")
 for f in DriveRelay driverelay-engine; do echo "$f: $(lipo -archs "$APP/Contents/MacOS/$f")"; done
-ls -lh "$DMG"
+ls -lh "$DMG" "$DMG.sha256"
 echo "$DMG"

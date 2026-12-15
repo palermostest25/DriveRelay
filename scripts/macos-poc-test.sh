@@ -41,7 +41,11 @@ case "$MODE" in
     ;;
 esac
 
-USBIP_APP="/Applications/usbip.app"
+if [ -x "/Applications/DriveRelay.app/Contents/Helpers/usbip.app/Contents/MacOS/usbip-macos" ]; then
+  USBIP_APP="/Applications/DriveRelay.app/Contents/Helpers/usbip.app"
+else
+  USBIP_APP="/Applications/usbip.app"
+fi
 USBIP_BIN="$USBIP_APP/Contents/MacOS/usbip-macos"
 REPORT="$HOME/Desktop/vusb-macos-report-${MODE}-$(date +%Y%m%d-%H%M%S).txt"
 
@@ -148,8 +152,8 @@ log "--- 6. diskutil info (Volume Partition) ---"
 diskutil info "$PART_DEV" | tee -a "$REPORT"
 
 log ""
-log "--- 7. system_profiler SPUSBDataType (matching VirtualUSB / 0x1209) ---"
-system_profiler SPUSBDataType 2>/dev/null | grep -B 2 -A 18 -iE "Virtual|0x1209|${PID_HEX}" | tee -a "$REPORT" || true
+log "--- 7. system_profiler SPUSBHostDataType/SPUSBDataType (matching VirtualUSB / 0x1209) ---"
+system_profiler SPUSBHostDataType SPUSBDataType 2>/dev/null | grep -B 2 -A 18 -iE "Virtual|0x1209|${PID_HEX}" | tee -a "$REPORT" || true
 
 log ""
 log "--- 8. IORegistry (IOUSBHostDevice) ---"

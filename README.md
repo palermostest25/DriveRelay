@@ -2,7 +2,7 @@
 
 A self-hosted server that presents storage to a Mac as a **real USB mass-storage device** over USB/IP, so applications such as rekordbox can export to "a USB stick" whose data actually lives on your server. Final branding is undecided.
 
-**Read `docs/STATUS.md` first**: it states exactly what has been verified, what has only been written, and what is missing. In particular, **nothing has been tested on macOS or in rekordbox yet.**
+**Read `docs/STATUS.md` first**: it states exactly what has been verified, what has only been written, and what is missing. The bundled USB attachment, file writes, app-managed safe eject (including busy refusal), and reconnect persistence are verified on a macOS 26 Apple Silicon CI runner; **interactive SwiftUI usage and rekordbox compatibility have not been tested on a personal Mac yet.**
 
 ## Install
 
@@ -18,7 +18,7 @@ One container, no privileged mode, no kernel modules. Data lives in the `drivere
 
 **2. Mac app**: download `DriveRelay-<version>.dmg` from the Releases page and drag DriveRelay to Applications. The original signed USB component is included inside the app and managed automatically; no separate download or installation is needed. Open DriveRelay from the menu bar, enter the server address, sign in, click Connect. Builds without a Developer ID are not notarised: right-click > Open the first time.
 
-**Status: the server side is verified on Linux; the Mac app compiles and passes its unit tests on a CI runner, but has not been run against a real USB attach, and nothing has been tested in rekordbox. Read `docs/STATUS.md`.**
+**Status: the server side is verified on Linux, and the shipped macOS DMG's bundled USB component, real USB attach, file persistence, and safe eject are verified on a macOS 26 Apple Silicon runner. Interactive SwiftUI controls and rekordbox have not been tested yet. Read `docs/STATUS.md`.**
 
 Create and manage drives in the web console, or from the CLI:
 
