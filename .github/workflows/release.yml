@@ -46,6 +46,7 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
   macos:
     needs: release
     runs-on: macos-latest
@@ -79,3 +80,4 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/macos/*.dmg
+          prerelease: ${{ contains(github.ref_name, '-') }}

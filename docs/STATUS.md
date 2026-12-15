@@ -17,14 +17,22 @@ Last updated: 2026-12-15. This file separates what has been **verified by runnin
 
 ## Written but NOT verified
 
-- **Everything on macOS.** No Mac was available. The upstream `usbip-macos` invocation (`-r HOST -p PORT attach --busid ID`) in the CLI and in `scripts/macos-poc-test.sh` is taken from research and has not been run.
+- **The Mac app at runtime.** It compiles as a universal binary and its 7 unit tests pass on a GitHub macOS runner (address handling, drive decoding, connect rules, BSD-disk discovery from `system_profiler` JSON, version comparison). Never run by a person: USB attach, Keychain, `diskutil` eject, notifications, launch at login, the UI layout are all unexercised. The engine inside it (Go) is the same code verified on Linux.
+- **Everything else on macOS.** No Mac was available. The upstream `usbip-macos` invocation (`-r HOST -p PORT attach --busid ID`) in the CLI and in `scripts/macos-poc-test.sh` is taken from research and has not been run.
 - **rekordbox compatibility.** Not tested at all. `docs/REKORDBOX_CHECKLIST.md` is the manual test plan. Do not assume it works.
 - Web UI (`services/server/web`): JavaScript parses, assets are embedded and served, but it has **not been opened in a browser**. Expect rough edges.
 - SSE event stream, `/metrics`, image download endpoint: implemented, no automated test.
-- Docker image and `compose.yaml`: written, **never built** (no Docker on the build machine). CI will build it on the first tag.
-- GitHub Actions workflows: written, never run.
+- Signing and notarisation steps in `build-dmg.sh` / `release.yml`: written, never run (no Apple credentials). Builds are ad-hoc signed.
+
+| Docker: image builds; `compose.yaml` stack (read-only, all caps dropped, named volume) starts, serves the web console, logs in, creates a drive, speaks TLS 1.3 on the data port, and keeps data across a restart | CI `docker` job |
+| macOS: universal app + DMG build, `hdiutil verify` valid, Swift unit tests pass, embedded engine runs | CI `macOS app` job |
+| `connect` always releases the lease it took (clean if the USB side never started, unclean on lost lease or emergency signal) | `cli/driverelay` tests |
 
 ## Known limitations of what exists
+
+- **No silent auto-update.** The app checks GitHub for a newer release and opens the page; Sparkle-style updates need a signing key and a notarised build.
+- **The USB/IP component is not bundled.** `usbip.app` (karstx/usbip-macos) must be installed separately: it has no licence permitting redistribution and carries an Apple entitlement a rebuild would lose.
+- **Unnotarised builds** trigger Gatekeeper until a Developer ID certificate and notarisation credentials are added as repository secrets (`MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`, `MACOS_SIGN_IDENTITY`, `NOTARY_APPLE_ID`, `NOTARY_TEAM_ID`, `NOTARY_PASSWORD`).
 
 - **Single-writer attach only.** There is no read-only attach and no safe read-only file browsing while a drive is attached. Browsing a free drive's files from the web is not implemented.
 - **The filesystem "check" is structural**, not an fsck: MBR/boot sector sanity, both FAT copies identical, clean-shutdown bit, cluster accounting. It does not walk directories or cluster chains. After an unclean session, run a real `fsck.vfat` on a Linux host if the data matters.
@@ -38,7 +46,7 @@ Last updated: 2026-12-15. This file separates what has been **verified by runnin
 
 ## Not started
 
-- Native macOS app (SwiftUI menu bar, Keychain, DiskArbitration eject, launch at login, auto-update) and the Apple entitlement / notarisation work. The CLI (`driverelay connect`) is the interim client.
+- Apple signing/notarisation, Sparkle auto-update, DiskArbitration-based (rather than `diskutil`) eject, an app icon.
 - Storage providers and cloud sync (local-only today): rclone integration, S3/MinIO, SMB, NFS, WebDAV, SFTP, Google Drive, OneDrive, Dropbox; sync queue, retries, bandwidth limits, changed-block tracking, remote/incremental backups, retention policies, scheduled snapshots.
 - OIDC / Google sign-in, webhooks.
 - Physical USB replication and import from physical devices, disk image import, resize, exFAT.
